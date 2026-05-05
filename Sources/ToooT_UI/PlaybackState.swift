@@ -51,6 +51,16 @@ public final class PlaybackState: @unchecked Sendable {
     /// for one channel. Replace mode clears the lane on each new record;
     /// overdub mode appends. Loop mode appends one take per loop pass.
     public var takeLanes: [Int: TakeLane] = [:]
+    /// Linear arrangement (timeline of clips on tracks). Owned here so
+    /// `Timeline.publishSnapshot` can thread it into `SongSnapshot` —
+    /// without that, the render path's arrangement consumption never
+    /// fires in live playback (only in tests). Nil = pure pattern-grid
+    /// playback through the order list.
+    public var arrangement: Arrangement? = nil
+    /// Session-view (clip launcher) state. Live cells are translated into
+    /// a render-thread-safe `SessionLiveSnapshot` at publish time and
+    /// dispatched alongside arrangement clips.
+    public var sessionGrid: SessionGrid? = nil
     /// Mode for the next `startRecording` call. Defaults to .replace —
     /// the legacy behavior. Overdub leaves prior takes intact and stacks
     /// the new one on top.
@@ -309,11 +319,13 @@ public final class PlaybackState: @unchecked Sendable {
 }
 
 public enum WorkbenchTab: String, CaseIterable, Identifiable {
-    case dashboard = "Dashboard", patterns = "Sequencer", pianoRoll = "Piano Roll", mixer = "Mastering", automation = "Automation", spatial = "Spatial 3D", spectral = "Spectral", plugins = "DSP Rack", video = "Video Sync", midi = "MIDI I/O", neural = "Neural", instruments = "Envelopes", samples = "Waveform"
+    case dashboard = "Dashboard", patterns = "Sequencer", pianoRoll = "Piano Roll", mixer = "Mastering", automation = "Automation", spatial = "Spatial 3D", spectral = "Spectral", plugins = "DSP Rack", video = "Video Sync", midi = "MIDI I/O", neural = "Neural", instruments = "Envelopes", samples = "Waveform", takes = "Takes", help = "Help"
     public var id: String { self.rawValue }
     public var icon: String {
         switch self {
         case .dashboard: return "house.fill"; case .patterns: return "pianokeys"; case .instruments: return "waveform.path.ecg"; case .samples: return "waveform"; case .pianoRoll: return "pianokeys.inverse"; case .mixer: return "slider.vertical.3"; case .automation: return "chart.line.uptrend.xyaxis"; case .spatial: return "arkit"; case .video: return "video.fill"; case .plugins: return "fx"; case .midi: return "cable.connector"; case .neural: return "brain.head.profile"; case .spectral: return "waveform.and.magnifyingglass"
+        case .takes: return "rectangle.stack"
+        case .help: return "questionmark.circle"
         }
     }
 }

@@ -58,6 +58,12 @@ public struct EngineSharedState {
     public var isMasterLimiterEnabled: Int32 = 1 // On by default for safety
     public var sidechainChannel: Int32 = -1 // -1 = disabled, 0...255 = source channel
     public var sidechainAmount: Float = 0.0 // 0.0 = none, 1.0 = full duck
+    /// Opt-in flag for the parallel voice-processing path inside the realtime
+    /// render block (see `RTVoiceScheduler` and `AudioRenderNode.renderBlock`).
+    /// Defaults to 0 (serial). Set to 1 from the UI to dispatch voice.process()
+    /// across a pre-spawned worker pool. Treat as experimental until stress-
+    /// validated on representative projects.
+    public var realtimeMulticoreEnabled: Int32 = 0
     public var bpm: Int32 = 125
     public var ticksPerRow: Int32 = 6
     /// Algorithmic seed — written by the audio engine each row, read atomically by synthesis

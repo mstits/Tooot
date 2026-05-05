@@ -46,6 +46,31 @@ public enum ClipKind: String, Codable, Sendable {
     case midi       // raw MIDI sequence
 }
 
+/// A single MIDI event embedded in a `.midi` clip. Beat offset is relative to the
+/// clip's `start` — that way clips remain self-contained and survive moves on the
+/// timeline without renumbering. The event's `note` is a standard MIDI note number
+/// (60 = middle C) and `instrument` indexes into the song's instrument table, the
+/// same way a pattern event's `instrument` byte does.
+public struct ClipMIDIEvent: Codable, Sendable, Hashable {
+    public enum Kind: String, Codable, Sendable {
+        case noteOn
+        case noteOff
+    }
+    public var beatOffset: Double
+    public var kind: Kind
+    public var note: Int       // MIDI note number 0…127
+    public var velocity: Int   // 0…127
+    public var instrument: Int // bank index, 1…255
+
+    public init(beatOffset: Double, kind: Kind, note: Int, velocity: Int, instrument: Int) {
+        self.beatOffset = beatOffset
+        self.kind = kind
+        self.note = note
+        self.velocity = velocity
+        self.instrument = instrument
+    }
+}
+
 /// A single clip on a track. Start is in beats, duration is in beats. Source is
 /// kind-dependent — for .pattern a pattern index; for .audio a SampleRegion offset;
 /// for .midi an index into an owned MIDI event array.
@@ -57,7 +82,7 @@ public struct Clip: Codable, Sendable, Identifiable {
     public var duration: Beats
 
     /// For .pattern clips: pattern index. For .audio clips: bank offset (Float count).
-    /// For .midi clips: index into Track.midiEvents.
+    /// For .midi clips: unused (events live on `midiEvents`).
     public var sourceIndex: Int
     /// For .audio clips: length in source samples — lets us distinguish the clip's
     /// duration-in-timeline (which can be stretched / shortened via warp) from the
@@ -73,12 +98,17 @@ public struct Clip: Codable, Sendable, Identifiable {
     public var playbackRate: Double
     public var muted: Bool
 
+    /// MIDI events for `.midi` clips. Beat offsets are relative to `start`.
+    /// Empty for non-MIDI clip kinds.
+    public var midiEvents: [ClipMIDIEvent]
+
     public init(kind: ClipKind, name: String = "",
                 start: Beats, duration: Beats,
                 sourceIndex: Int = 0, sourceLength: Int = 0,
                 fadeInBeats: Beats = .zero, fadeOutBeats: Beats = .zero,
                 gainLinear: Float = 1.0, playbackRate: Double = 1.0,
-                muted: Bool = false) {
+                muted: Bool = false,
+                midiEvents: [ClipMIDIEvent] = []) {
         self.id = UUID()
         self.name = name; self.kind = kind
         self.start = start; self.duration = duration
@@ -86,6 +116,31 @@ public struct Clip: Codable, Sendable, Identifiable {
         self.fadeInBeats = fadeInBeats; self.fadeOutBeats = fadeOutBeats
         self.gainLinear = gainLinear; self.playbackRate = playbackRate
         self.muted = muted
+        self.midiEvents = midiEvents
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, kind, start, duration
+        case sourceIndex, sourceLength
+        case fadeInBeats, fadeOutBeats, gainLinear, playbackRate, muted
+        case midiEvents
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id           = try c.decode(UUID.self,    forKey: .id)
+        self.name         = try c.decode(String.self,  forKey: .name)
+        self.kind         = try c.decode(ClipKind.self, forKey: .kind)
+        self.start        = try c.decode(Beats.self,   forKey: .start)
+        self.duration     = try c.decode(Beats.self,   forKey: .duration)
+        self.sourceIndex  = try c.decode(Int.self,     forKey: .sourceIndex)
+        self.sourceLength = try c.decode(Int.self,     forKey: .sourceLength)
+        self.fadeInBeats  = try c.decode(Beats.self,   forKey: .fadeInBeats)
+        self.fadeOutBeats = try c.decode(Beats.self,   forKey: .fadeOutBeats)
+        self.gainLinear   = try c.decode(Float.self,   forKey: .gainLinear)
+        self.playbackRate = try c.decode(Double.self,  forKey: .playbackRate)
+        self.muted        = try c.decode(Bool.self,    forKey: .muted)
+        self.midiEvents   = try c.decodeIfPresent([ClipMIDIEvent].self, forKey: .midiEvents) ?? []
     }
 
     public var endBeat: Beats { Beats(start.value + duration.value) }
@@ -232,6 +287,78 @@ public final class Arrangement: @unchecked Sendable, Codable {
             }
         }
         return nil
+    }
+
+    /// Render-path helper: rows-per-beat the engine quantizes against (4 = the
+    /// tracker convention of 16th-note granularity in 4/4). Centralised so both
+    /// the audio-clip start/end window and the MIDI-event window agree.
+    public static let rowsPerBeat: Double = 4.0
+
+    /// Returns audio clips whose `start` falls within the row window
+    /// `[beat, beat + 1/rowsPerBeat)`. Used by the render path to fire a
+    /// one-shot voice trigger at clip onset. Honors solo / mute.
+    public func audioClipsStarting(forChannel ch: Int, atBeat beat: Double) -> [Clip] {
+        let rowSpan = 1.0 / Self.rowsPerBeat
+        let anySolo = tracks.contains { $0.soloed }
+        var out: [Clip] = []
+        for track in tracks where track.channelIndex == ch {
+            if anySolo && !track.soloed { continue }
+            if track.muted { continue }
+            for clip in track.clips where clip.kind == .audio {
+                guard !clip.muted else { continue }
+                if clip.start.value >= beat && clip.start.value < beat + rowSpan {
+                    out.append(clip)
+                }
+            }
+        }
+        return out
+    }
+
+    /// Returns audio clips whose `endBeat` falls within the row window
+    /// `[beat, beat + 1/rowsPerBeat)`. Used by the render path to silence a
+    /// channel at clip end without waiting for the underlying sample to finish.
+    public func audioClipsEnding(forChannel ch: Int, atBeat beat: Double) -> [Clip] {
+        let rowSpan = 1.0 / Self.rowsPerBeat
+        let anySolo = tracks.contains { $0.soloed }
+        var out: [Clip] = []
+        for track in tracks where track.channelIndex == ch {
+            if anySolo && !track.soloed { continue }
+            if track.muted { continue }
+            for clip in track.clips where clip.kind == .audio {
+                guard !clip.muted else { continue }
+                let endBeat = clip.endBeat.value
+                if endBeat >= beat && endBeat < beat + rowSpan {
+                    out.append(clip)
+                }
+            }
+        }
+        return out
+    }
+
+    /// Returns MIDI events whose absolute beat (`clip.start + beatOffset`) falls
+    /// within the row window `[beat, beat + 1/rowsPerBeat)` for the given
+    /// channel. Honors solo / mute on both the track and the clip.
+    public func midiEvents(forChannel ch: Int, atBeat beat: Double) -> [ClipMIDIEvent] {
+        let rowSpan = 1.0 / Self.rowsPerBeat
+        let anySolo = tracks.contains { $0.soloed }
+        var out: [ClipMIDIEvent] = []
+        for track in tracks where track.channelIndex == ch {
+            if anySolo && !track.soloed { continue }
+            if track.muted { continue }
+            for clip in track.clips where clip.kind == .midi {
+                guard !clip.muted else { continue }
+                let clipStart = clip.start.value
+                let clipEnd = clip.endBeat.value
+                if clipEnd <= beat || clipStart >= beat + rowSpan { continue }
+                for ev in clip.midiEvents {
+                    let absBeat = clipStart + ev.beatOffset
+                    if absBeat >= beat && absBeat < beat + rowSpan {
+                        out.append(ev)
+                    }
+                }
+            }
+        }
+        return out
     }
 
     // MARK: - Serialization helpers (for .mad TOOO chunk alongside scenes + plugin states)

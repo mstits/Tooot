@@ -12,6 +12,72 @@ import Synchronization
 
 public typealias SpatialPushCallback = @Sendable (Int, UnsafePointer<Float>, Int) -> Void
 
+// MARK: - TakeLaneSnapshot
+
+/// Render-thread-safe snapshot of one channel's comp regions. Built by
+/// `Timeline.publishSnapshot` from `TakeLane` + cached bank offsets, so
+/// `processTickSequencer` can trigger take playback at region starts
+/// without touching Swift class state on the audio thread.
+public struct TakeLaneSnapshot: Sendable {
+    public struct Region: Sendable, Hashable {
+        public let startBeat: Double
+        public let endBeat: Double
+        /// Bank offset of the take's PCM. 0 means the take wasn't cached
+        /// (e.g. a project that loaded but hasn't been auditioned yet) —
+        /// region is silent.
+        public let bankOffset: Int
+        public let bankLength: Int
+        public init(startBeat: Double, endBeat: Double,
+                    bankOffset: Int, bankLength: Int) {
+            self.startBeat = startBeat; self.endBeat = endBeat
+            self.bankOffset = bankOffset; self.bankLength = bankLength
+        }
+    }
+    public let channel: Int
+    public let regions: [Region]
+    public init(channel: Int, regions: [Region]) {
+        self.channel = channel; self.regions = regions
+    }
+}
+
+// MARK: - SessionLiveSnapshot
+
+/// Render-thread-safe snapshot of currently-playing session cells.
+/// Built on the main thread from `SessionGrid.livePlayback` at publish
+/// time — `processTickSequencer` reads it lock-free as part of `SongSnapshot`.
+/// Each cell behaves like a looping arrangement clip on its track's channel.
+public struct SessionLiveSnapshot: Sendable {
+    public struct Cell: Sendable, Hashable {
+        /// Tracker channel this cell drives (matches the session-grid column).
+        public let channel: Int
+        /// Project beat at which this cell went live. Loop math uses
+        /// `(beatNow - liveSinceBeat) modulo loopBeats`.
+        public let liveSinceBeat: Double
+        /// Loop length in beats (the clip's `duration` for pattern/midi,
+        /// the audio sample length for `.audio`).
+        public let loopBeats: Double
+        public let kind: ClipKind
+        /// For `.pattern` cells: pattern index. For `.audio`: bank offset.
+        /// For `.midi`: ignored (events live on `midiEvents`).
+        public let sourceIndex: Int
+        public let sourceLength: Int
+        public let gainLinear: Float
+        public let midiEvents: [ClipMIDIEvent]
+
+        public init(channel: Int, liveSinceBeat: Double, loopBeats: Double,
+                    kind: ClipKind, sourceIndex: Int, sourceLength: Int,
+                    gainLinear: Float, midiEvents: [ClipMIDIEvent] = []) {
+            self.channel = channel; self.liveSinceBeat = liveSinceBeat
+            self.loopBeats = loopBeats; self.kind = kind
+            self.sourceIndex = sourceIndex; self.sourceLength = sourceLength
+            self.gainLinear = gainLinear; self.midiEvents = midiEvents
+        }
+    }
+    public let cells: [Cell]
+    public init(cells: [Cell]) { self.cells = cells }
+    public static let empty = SessionLiveSnapshot(cells: [])
+}
+
 // MARK: - SongSnapshot
 
 public struct SongSnapshot: @unchecked Sendable {
@@ -25,6 +91,15 @@ public struct SongSnapshot: @unchecked Sendable {
     /// playing the clip's referenced pattern instead. When nil (the
     /// default), classic pattern-grid playback applies.
     public let arrangement: Arrangement?
+    /// Optional session-view live cells. When non-nil and a cell's
+    /// `channel` matches the dispatch channel, the cell takes priority
+    /// over arrangement and order-list lookups (matches the Ableton
+    /// "session overrides arrangement" rule).
+    public let sessionLive: SessionLiveSnapshot?
+    /// Optional comp regions per channel. When the playhead crosses a
+    /// region's `startBeat`, the engine triggers a one-shot voice into
+    /// the referenced take's bank PCM — same shape as audio clips.
+    public let takeLanes: [TakeLaneSnapshot]?
 
     // Per-instrument envelope enable flags (raw pointers for RT safety)
     public let volEnvEnabled:   UnsafeMutablePointer<Int32>
@@ -68,7 +143,9 @@ public struct SongSnapshot: @unchecked Sendable {
                 volEnv: UnsafeMutablePointer<Int32>,
                 panEnv: UnsafeMutablePointer<Int32>,
                 pitchEnv: UnsafeMutablePointer<Int32>,
-                arrangement: Arrangement? = nil) {
+                arrangement: Arrangement? = nil,
+                sessionLive: SessionLiveSnapshot? = nil,
+                takeLanes: [TakeLaneSnapshot]? = nil) {
         self.events      = events
         self.instruments = instruments
         self.orderList   = orderList
@@ -77,6 +154,8 @@ public struct SongSnapshot: @unchecked Sendable {
         self.panEnvEnabled   = panEnv
         self.pitchEnvEnabled = pitchEnv
         self.arrangement = arrangement
+        self.sessionLive = sessionLive
+        self.takeLanes   = takeLanes
     }
 }
 
@@ -137,6 +216,11 @@ public final class RenderResources: @unchecked Sendable {
     public let channelLatencies:   UnsafeMutablePointer<Int>
     public let maxDelayFrames:     Int = 44100 // 1 second maximum PDC
 
+    /// Flat float slab for modulation source values, one slot per source.
+    /// Sized at `kModSlotCount`; allocated at init, never resized.
+    public let modBuffer:          UnsafeMutablePointer<Float>
+    public static let kModSlotCount: Int = 128
+
     // Per-channel pending effect storage for cross-tick effects (ECx, EDx, EEx)
     public let pendingEffect:      UnsafeMutablePointer<UInt8>   // effect command
     public let pendingParam:       UnsafeMutablePointer<UInt8>   // effect param
@@ -182,6 +266,8 @@ public final class RenderResources: @unchecked Sendable {
         envelopeScratch.initialize(repeating: EnvelopePoint(pos: 0, val: 0), count: 32)
         scratchMono      = .allocate(capacity: maxFrames)
         scratchMono.initialize(repeating: 0, count: maxFrames)
+        modBuffer        = .allocate(capacity: RenderResources.kModSlotCount)
+        modBuffer.initialize(repeating: 0, count: RenderResources.kModSlotCount)
         pendingEffect    = .allocate(capacity: kMaxChannels)
         pendingEffect.initialize(repeating: 0, count: kMaxChannels)
         pendingParam     = .allocate(capacity: kMaxChannels)
@@ -279,6 +365,7 @@ public final class RenderResources: @unchecked Sendable {
         positionsScratch.deallocate()
         envelopeScratch.deallocate()
         scratchMono.deallocate()
+        modBuffer.deallocate()
         pendingEffect.deallocate()
         pendingParam.deallocate()
         activeChannelIndices.deallocate()
@@ -293,6 +380,8 @@ public final class AudioRenderNode: Sendable {
     /// `Unmanaged.takeUnretainedValue` — main thread publishes via
     /// `swapAutomationSnapshot`. Same lifecycle pattern as song snapshots.
     private let _automationPtr: Atomic<UInt> = .init(0)
+    private let _modPtr: Atomic<UInt> = .init(0)
+    private let modDealloc: AtomicRingBuffer<UInt> = .init(capacity: 2048)
     public let resources:  RenderResources
     nonisolated(unsafe) public let statePtr: UnsafeMutablePointer<EngineSharedState>
     public let sampleBank: UnifiedSampleBank
@@ -314,6 +403,15 @@ public final class AudioRenderNode: Sendable {
     /// at the end of every render block. Thread-safe by confinement: only the
     /// render thread touches it.
     public let masterMeter: MasterMeter = MasterMeter()
+
+    /// Optional worker pool driving the parallel voice path inside the realtime
+    /// render block. Lazily started from the audio thread the first time
+    /// `state.realtimeMulticoreEnabled` flips to non-zero. Lives for the engine's
+    /// lifetime; `stop()` is called from `deinit`.
+    public let voiceScheduler: RTVoiceScheduler = RTVoiceScheduler()
+    /// Mirrors `state.realtimeMulticoreEnabled` so we only call `start()` once.
+    /// Touched only from the audio thread inside the render block.
+    nonisolated(unsafe) private var multicoreActive: Bool = false
 
 
     nonisolated(unsafe) public var midiOut: (@Sendable (UInt8, UInt8, UInt8) -> Void)?
@@ -339,6 +437,7 @@ public final class AudioRenderNode: Sendable {
     }
 
     deinit {
+        voiceScheduler.stop()
         let raw = _snapshotPtr.load(ordering: .relaxed)
         if raw != 0 { Unmanaged<SnapshotBox>.fromOpaque(UnsafeRawPointer(bitPattern: raw)!).release() }
         while let taggedRaw = deallocationQueue.pop() {
@@ -354,6 +453,13 @@ public final class AudioRenderNode: Sendable {
         while let raw = automationDealloc.pop() {
             if let ptr = UnsafeMutableRawPointer(bitPattern: raw) {
                 Unmanaged<AutomationSnapshot>.fromOpaque(ptr).release()
+            }
+        }
+        let mRaw = _modPtr.load(ordering: .relaxed)
+        if mRaw != 0 { Unmanaged<ModSnapshot>.fromOpaque(UnsafeRawPointer(bitPattern: mRaw)!).release() }
+        while let raw = modDealloc.pop() {
+            if let ptr = UnsafeMutableRawPointer(bitPattern: raw) {
+                Unmanaged<ModSnapshot>.fromOpaque(ptr).release()
             }
         }
     }
@@ -382,6 +488,22 @@ public final class AudioRenderNode: Sendable {
         return Unmanaged<AutomationSnapshot>.fromOpaque(p).takeUnretainedValue()
     }
 
+    /// Publishes a modulation graph atomically. Same lifecycle as automation —
+    /// the audio thread reads without retaining; old snapshots drain through
+    /// `processDeallocations` on MainActor.
+    public func swapModSnapshot(_ new: ModSnapshot) {
+        let newRaw = UInt(bitPattern: Unmanaged.passRetained(new).toOpaque())
+        let old = _modPtr.exchange(newRaw, ordering: .acquiringAndReleasing)
+        if old != 0 { _ = modDealloc.push(old) }
+    }
+
+    @inline(__always)
+    fileprivate func currentModSnapshot() -> ModSnapshot? {
+        let raw = _modPtr.load(ordering: .acquiring)
+        guard raw != 0, let p = UnsafeRawPointer(bitPattern: raw) else { return nil }
+        return Unmanaged<ModSnapshot>.fromOpaque(p).takeUnretainedValue()
+    }
+
     @MainActor
     public func processDeallocations() {
         MainActor.assertIsolated()
@@ -396,6 +518,11 @@ public final class AudioRenderNode: Sendable {
         while let raw = automationDealloc.pop() {
             if let ptr = UnsafeMutableRawPointer(bitPattern: raw) {
                 Unmanaged<AutomationSnapshot>.fromOpaque(ptr).release()
+            }
+        }
+        while let raw = modDealloc.pop() {
+            if let ptr = UnsafeMutableRawPointer(bitPattern: raw) {
+                Unmanaged<ModSnapshot>.fromOpaque(ptr).release()
             }
         }
     }
@@ -439,6 +566,78 @@ public final class AudioRenderNode: Sendable {
     ///
     /// Unknown target IDs are ignored — callers can stash custom IDs (e.g. plugin
     /// parameter automation) in the same bank and route them elsewhere.
+    /// Evaluates the modulation graph: populates `res.modBuffer` for each
+    /// source, then sweeps slots and accumulates `source × amount` into the
+    /// corresponding destination. Bipolar slots scale to `[-amount, +amount]`,
+    /// unipolar to `[0, amount]`. Called once per row tick from
+    /// `processTickSequencer` immediately after automation, so modulation
+    /// stacks on top of automation values rather than overwriting them.
+    @inline(__always)
+    fileprivate static func evaluateModulation(
+        _ mod: ModSnapshot,
+        beat: Double,
+        sampleRate: Double,
+        res: RenderResources,
+        state: UnsafeMutablePointer<EngineSharedState>
+    ) {
+        // Phase 1 — populate sources into res.modBuffer.
+        // beat-time = beat / (bpm/60), but we already have `beat` so derive seconds.
+        let secs = beat * 60.0 / Double(max(1, state.pointee.bpm))
+        for (i, src) in mod.sources.enumerated() where i < RenderResources.kModSlotCount {
+            switch src.kind {
+            case .lfo:
+                let rate = Float(bitPattern: src.param)
+                res.modBuffer[i] = sinf(2.0 * .pi * rate * Float(secs))
+            case .sidechainPeak:
+                res.modBuffer[i] = res.sidechainPeak
+            case .envelope:
+                // Reserved — not driven yet. Stays at last-written value.
+                break
+            case .midiCC:
+                // CC values arrive on the eventBuffer; for v1 we leave the slot
+                // as last-known. A future MIDI dispatcher will write into it.
+                break
+            }
+        }
+        // Phase 2 — apply slots in pre-sorted order.
+        guard let slotsPtr = mod.slotsPtr else { return }
+        for i in 0..<mod.slots.count {
+            let s = slotsPtr[i]
+            let srcIdx = Int(s.sourceIndex)
+            guard srcIdx >= 0 && srcIdx < RenderResources.kModSlotCount else { continue }
+            let raw = res.modBuffer[srcIdx]
+            // Unipolar shifts [-1,1] → [0,1] so a sin LFO modulates positive-only.
+            let value = s.bipolar ? raw * s.amount : (raw + 1) * 0.5 * s.amount
+            switch s.destinationKind {
+            case .channelVolume:
+                let ch = Int(s.destinationIndex)
+                if ch >= 0 && ch < kMaxChannels {
+                    res.channelVolumes[ch] = max(0, res.channelVolumes[ch] + value)
+                }
+            case .channelPan:
+                let ch = Int(s.destinationIndex)
+                if ch >= 0 && ch < kMaxChannels {
+                    res.channelPans[ch] = max(0, min(1, res.channelPans[ch] + value))
+                }
+            case .channelSend:
+                let packed = Int(s.destinationIndex)
+                let ch  = packed / kAuxBusCount
+                let bus = packed % kAuxBusCount
+                if ch >= 0 && ch < kMaxChannels && bus >= 0 && bus < kAuxBusCount {
+                    let idx = ch * kAuxBusCount + bus
+                    res.sendAmounts[idx] = max(0, min(1, res.sendAmounts[idx] + value))
+                }
+            case .busVolume:
+                let bus = Int(s.destinationIndex)
+                if bus >= 0 && bus < kAuxBusCount {
+                    res.busVolumes[bus] = max(0, res.busVolumes[bus] + value)
+                }
+            case .masterVolume:
+                state.pointee.masterVolume = max(0, state.pointee.masterVolume + value)
+            }
+        }
+    }
+
     @inline(__always)
     fileprivate static func applyAutomation(
         _ auto: AutomationSnapshot,
@@ -497,6 +696,49 @@ public final class AudioRenderNode: Sendable {
         }
     }
 
+    // MARK: - MIDI Dispatch (shared by arrangement clips and session live cells)
+
+    @inline(__always)
+    private static func dispatchMIDI(
+        ev: ClipMIDIEvent,
+        ch: Int,
+        snap: SongSnapshot,
+        res: RenderResources,
+        voicePtr: UnsafeMutablePointer<SynthVoice>
+    ) {
+        switch ev.kind {
+        case .noteOff:
+            voicePtr.pointee.active = false
+        case .noteOn:
+            let instID = ev.instrument
+            guard instID > 0 && instID < 256 else { return }
+            res.channelMemory[ch] = instID
+            let inst = snap.instruments[instID]
+            let noteNum = max(0, min(127, ev.note))
+            let freq = Float(440.0 * pow(2.0, Double(noteNum - 69) / 12.0))
+            guard let region = inst.region(for: noteNum) else { return }
+            let velF = Float(max(0, min(127, ev.velocity))) / 127.0
+            voicePtr.pointee.trigger(
+                frequency: freq,
+                velocity: velF,
+                offset: region.offset,
+                length: region.length,
+                isStereo: region.isStereo,
+                loopType: region.loopType,
+                loopStart: region.loopStart,
+                loopLength: region.loopLength,
+                volumeEnvelope: inst.volumeEnvelope,
+                panningEnvelope: inst.panningEnvelope,
+                pitchEnvelope: inst.pitchEnvelope,
+                volumeEnvOn: snap.volEnvEnabled[instID] != 0,
+                panningEnvOn: snap.panEnvEnabled[instID] != 0,
+                pitchEnvOn: snap.pitchEnvEnabled[instID] != 0,
+                finetune: region.finetune,
+                defaultPan: res.channelPans[ch]
+            )
+        }
+    }
+
     // MARK: - Shared Sequencer Tick Logic
 
     /// Processes one sequencer tick: row advancement, event dispatch, per-tick effects, and
@@ -515,7 +757,9 @@ public final class AudioRenderNode: Sendable {
         res:         RenderResources,
         currentTick: Int,
         wrapOnEnd:   Bool,
-        auto:        AutomationSnapshot? = nil
+        sampleRate:  Double = 44100,
+        auto:        AutomationSnapshot? = nil,
+        mod:         ModSnapshot? = nil
     ) -> Bool {
 
         if state.pointee.isPlaying != 0 && currentTick == 0 {
@@ -531,9 +775,25 @@ public final class AudioRenderNode: Sendable {
             // Automation: evaluate every active lane against the current beat
             // and write into RT params before voices are triggered for this row.
             // Tracker convention: 4 rows = 1 beat (16th-note grid in 4/4).
+            let beatHere = Double(absRow) / 4.0
             if let auto, !auto.lanes.isEmpty {
-                let beat = Double(absRow) / 4.0
-                applyAutomation(auto, beat: beat, res: res, state: state)
+                applyAutomation(auto, beat: beatHere, res: res, state: state)
+            }
+            // Modulation: stack on top of automation. Evaluator populates
+            // mod-source slots first, then applies slot writes additively.
+            if let mod, !mod.slots.isEmpty {
+                evaluateModulation(mod, beat: beatHere, sampleRate: sampleRate,
+                                   res: res, state: state)
+            }
+
+            // Metronome click trigger — runs once per row when the flag is set,
+            // for both realtime renderBlock and offline renderOffline. The
+            // per-frame summing into the master bus lives in each render path
+            // because it iterates the audio buffer.
+            if state.pointee.isMetronomeEnabled != 0 && currentTick == 0 {
+                res.metronomeAmplitude = 0.3
+                // Higher pitch on the first row of a pattern (downbeat).
+                res.metronomePhase = state.pointee.currentEngineRow == 0 ? 1600.0 : 800.0
             }
 
             var nextRow       = state.pointee.currentEngineRow + 1
@@ -553,15 +813,30 @@ public final class AudioRenderNode: Sendable {
                 res.pendingParam[ch] = 0
             }
 
-            // Arrangement-driven playback: when snap.arrangement is non-nil,
-            // each track's active pattern clip overrides the order-list lookup
-            // for that track's channelIndex. Channels with no active clip fall
-            // through to the standard pattern-grid path. Beat conversion uses
-            // the tracker convention of 4 rows per beat.
+            // Playback priority chain:
+            //   1. Session live cell (Ableton "session overrides arrangement" rule)
+            //   2. Arrangement pattern clip (per-channel override)
+            //   3. Order list (default tracker playback)
+            // Audio/MIDI clips on the session and the arrangement run additively
+            // and are dispatched in a separate per-channel pass below.
             let beatNow = Double(absRow) / 4.0
             for ch in 0..<kMaxChannels {
                 var eventRow = absRow
-                if let arr = snap.arrangement {
+                var sessionRowOverride: Int? = nil
+                if let sl = snap.sessionLive {
+                    for cell in sl.cells where cell.channel == ch && cell.kind == .pattern {
+                        let loopBeats = max(0.001, cell.loopBeats)
+                        let inClip = (beatNow - cell.liveSinceBeat).truncatingRemainder(dividingBy: loopBeats)
+                        if inClip >= 0 {
+                            let row = Int((inClip * 4.0).rounded(.down)) % 64
+                            sessionRowOverride = cell.sourceIndex * 64 + row
+                            break
+                        }
+                    }
+                }
+                if let r = sessionRowOverride {
+                    eventRow = r
+                } else if let arr = snap.arrangement {
                     if let (trackPat, rowInClip) = arr.activePatternRow(forChannel: ch, atBeat: beatNow) {
                         eventRow = trackPat * 64 + rowInClip
                     }
@@ -653,6 +928,128 @@ public final class AudioRenderNode: Sendable {
                 } else if ev.effectCommand == 0x0D && !didJump {
                     nextOrder += 1; didJump = true
                     jumpRow = Int32((ev.effectParam >> 4) * 10 + (ev.effectParam & 0x0F))
+                }
+            }
+
+            // Audio + MIDI clip dispatch: runs once per row, same boundary as
+            // pattern events. Pattern clips (handled above by activePatternRow)
+            // override the order list; .audio and .midi clips run additively
+            // and won't conflict because they trigger per-channel by clip onset
+            // / explicit MIDI events rather than rewriting the row.
+            if let arr = snap.arrangement {
+                for ch in 0..<kMaxChannels {
+                    let voicePtr = res.voices.advanced(by: ch)
+
+                    // Audio clip end first — silence the channel at clip end so
+                    // a subsequent on-row trigger lands on a quiet voice.
+                    if !arr.audioClipsEnding(forChannel: ch, atBeat: beatNow).isEmpty {
+                        voicePtr.pointee.active = false
+                    }
+
+                    // Audio clip start: trigger a one-shot voice into the
+                    // unified bank region. PCM is already at the engine sample
+                    // rate, so playing back at the voice's natural rate (freq
+                    // == originalFrequency) yields 1× speed. Velocity is scaled
+                    // by gainLinear so per-clip gain is honored.
+                    for clip in arr.audioClipsStarting(forChannel: ch, atBeat: beatNow) {
+                        guard clip.sourceLength > 0 else { continue }
+                        let vel = max(0.0, min(1.0, clip.gainLinear))
+                        voicePtr.pointee.trigger(
+                            frequency: 440.0,
+                            velocity: vel,
+                            offset: clip.sourceIndex,
+                            length: clip.sourceLength,
+                            isStereo: false,
+                            loopType: .none,
+                            loopStart: 0, loopLength: 0,
+                            volumeEnvelope: .empty,
+                            panningEnvelope: .empty,
+                            pitchEnvelope: .empty,
+                            volumeEnvOn: false, panningEnvOn: false, pitchEnvOn: false,
+                            finetune: 0,
+                            defaultPan: res.channelPans[ch]
+                        )
+                    }
+
+                    // MIDI events on this row — translate noteOn/noteOff into
+                    // the same voice trigger machinery pattern noteOn uses.
+                    let midi = arr.midiEvents(forChannel: ch, atBeat: beatNow)
+                    for ev in midi {
+                        AudioRenderNode.dispatchMIDI(ev: ev, ch: ch, snap: snap, res: res, voicePtr: voicePtr)
+                    }
+                }
+            }
+
+            // Take lane comp regions: trigger the referenced take's PCM
+            // (already copied into the unified bank by `TakeLane.cacheInBank`)
+            // when the playhead first crosses each region's startBeat.
+            if let lanes = snap.takeLanes {
+                let rowSpan = 1.0 / 4.0
+                for lane in lanes {
+                    let ch = lane.channel
+                    guard ch >= 0 && ch < kMaxChannels else { continue }
+                    let voicePtr = res.voices.advanced(by: ch)
+                    for r in lane.regions {
+                        if r.startBeat >= beatNow && r.startBeat < beatNow + rowSpan && r.bankLength > 0 {
+                            voicePtr.pointee.trigger(
+                                frequency: 440.0,
+                                velocity: 1.0,
+                                offset: r.bankOffset,
+                                length: r.bankLength,
+                                isStereo: true,
+                                loopType: .none,
+                                loopStart: 0, loopLength: 0,
+                                volumeEnvelope: .empty,
+                                panningEnvelope: .empty,
+                                pitchEnvelope: .empty,
+                                volumeEnvOn: false, panningEnvOn: false, pitchEnvOn: false,
+                                finetune: 0,
+                                defaultPan: res.channelPans[ch]
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Session-live cells: audio cells trigger on each loop boundary,
+            // MIDI cells dispatch their events on each loop pass. Pattern
+            // cells already fed the row override above so are skipped here.
+            if let sl = snap.sessionLive {
+                for cell in sl.cells where cell.kind != .pattern {
+                    let ch = cell.channel
+                    guard ch >= 0 && ch < kMaxChannels else { continue }
+                    let voicePtr = res.voices.advanced(by: ch)
+                    let loopBeats = max(0.001, cell.loopBeats)
+                    let inLoop = (beatNow - cell.liveSinceBeat).truncatingRemainder(dividingBy: loopBeats)
+                    let rowSpan = 1.0 / 4.0
+                    if cell.kind == .audio {
+                        // Trigger at the start of every loop pass.
+                        if inLoop >= 0 && inLoop < rowSpan && cell.sourceLength > 0 {
+                            voicePtr.pointee.trigger(
+                                frequency: 440.0,
+                                velocity: max(0, min(1, cell.gainLinear)),
+                                offset: cell.sourceIndex,
+                                length: cell.sourceLength,
+                                isStereo: false,
+                                loopType: .none,
+                                loopStart: 0, loopLength: 0,
+                                volumeEnvelope: .empty,
+                                panningEnvelope: .empty,
+                                pitchEnvelope: .empty,
+                                volumeEnvOn: false, panningEnvOn: false, pitchEnvOn: false,
+                                finetune: 0,
+                                defaultPan: res.channelPans[ch]
+                            )
+                        }
+                    } else if cell.kind == .midi {
+                        for ev in cell.midiEvents {
+                            // Place event at its beatOffset within the loop;
+                            // dispatch when the playhead is in the corresponding row window.
+                            if ev.beatOffset >= inLoop && ev.beatOffset < inLoop + rowSpan {
+                                AudioRenderNode.dispatchMIDI(ev: ev, ch: ch, snap: snap, res: res, voicePtr: voicePtr)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -775,14 +1172,8 @@ public final class AudioRenderNode: Sendable {
                     state.pointee.samplesProcessed = (state.pointee.samplesProcessed + 1) % 1000000
 
                     let autoSnap = node.currentAutomationSnapshot()
-                    AudioRenderNode.processTickSequencer(snap: snap, state: state, res: res, currentTick: currentTick, wrapOnEnd: true, auto: autoSnap)
-                    
-                    // Metronome trigger: Trigger on tick 0 of every row if enabled
-                    if state.pointee.isMetronomeEnabled != 0 && currentTick == 0 {
-                        res.metronomeAmplitude = 0.3
-                        // Higher pitch for the start of pattern (order progression)
-                        res.metronomePhase = state.pointee.currentEngineRow == 0 ? 1600.0 : 800.0
-                    }
+                    let modSnap  = node.currentModSnapshot()
+                    AudioRenderNode.processTickSequencer(snap: snap, state: state, res: res, currentTick: currentTick, wrapOnEnd: true, sampleRate: node.sampleRate, auto: autoSnap, mod: modSnap)
 
                     let spt = (node.sampleRate * 2.5) / Double(max(32, state.pointee.bpm))
                     let tprTick = max(1, Int(state.pointee.ticksPerRow)); let withinRowTick = Float(currentTick) / Float(tprTick)
@@ -800,7 +1191,106 @@ public final class AudioRenderNode: Sendable {
                 if toProcess > 0 {
                     let scSource = state.pointee.sidechainChannel
                     let scAmount = state.pointee.sidechainAmount
-                    
+                    let multicore = state.pointee.realtimeMulticoreEnabled != 0
+
+                    if multicore {
+                        // Lazy-start the worker pool the first time the user
+                        // flips the flag on. Spawning N-1 workers leaves one
+                        // core for the audio thread itself.
+                        if !node.multicoreActive {
+                            let cores = max(1, ProcessInfo.processInfo.activeProcessorCount - 1)
+                            node.voiceScheduler.start(workerCount: min(cores, 8))
+                            node.multicoreActive = true
+                        }
+
+                        let activeCount = res.activeChannelCount
+                        let nodeSampleRate = Float(node.sampleRate)
+
+                        // Pass 1 (parallel): each worker processes its assigned
+                        // voices into thread-local scratch slots. PDC mutation
+                        // is per-channel so it stays safe in parallel. The
+                        // sidechain source's peak is captured here; only the
+                        // source voice writes `res.sidechainPeak`, so even
+                        // though the field is shared there is no race.
+                        node.voiceScheduler.parallelFor(total: activeCount) { idx in
+                            let i = res.activeChannelIndices[idx]
+                            let vp = res.voices.advanced(by: i)
+                            guard vp.pointee.active else { return }
+
+                            let sL = res.threadScratchL[idx]
+                            let sR = res.threadScratchR[idx]
+                            let sM = res.threadScratchMono[idx]
+                            vDSP_vclr(sL, 1, vDSP_Length(toProcess))
+                            vDSP_vclr(sR, 1, vDSP_Length(toProcess))
+                            vDSP_vclr(sM, 1, vDSP_Length(toProcess))
+                            vp.pointee.process(bufferL: sL, bufferR: sR,
+                                               scratchBuffer: res.threadInterpScratch[idx],
+                                               monoBuffer: sM,
+                                               positionsScratch: res.threadPositionsScratch[idx],
+                                               sampleBank: bank, count: toProcess,
+                                               sampleRate: nodeSampleRate)
+
+                            if Int32(i) == scSource {
+                                var p: Float = 0
+                                vDSP_maxmgv(sL, 1, &p, vDSP_Length(toProcess))
+                                res.sidechainPeak = max(res.sidechainPeak, p)
+                            }
+
+                            let lat = res.channelLatencies[i]
+                            if lat > 0 {
+                                let dBufL = res.delayBuffersL[i]
+                                let dBufR = res.delayBuffersR[i]
+                                let dMax = res.maxDelayFrames
+                                var dIdx = res.delayIndices[i]
+                                for j in 0..<toProcess {
+                                    let inL = sL[j]; let inR = sR[j]
+                                    dBufL[dIdx] = inL; dBufR[dIdx] = inR
+                                    let rIdx = (dIdx - lat + dMax) % dMax
+                                    sL[j] = dBufL[rIdx]; sR[j] = dBufR[rIdx]
+                                    dIdx = (dIdx + 1) % dMax
+                                }
+                                res.delayIndices[i] = dIdx
+                            }
+                        }
+
+                        // Pass 2 (serial reduce, on the audio thread):
+                        // accumulate each voice's PDC-applied scratch into the
+                        // shared mix + bus buffers. Spatial push runs here too
+                        // so the spatial sink stays single-threaded.
+                        for idx in 0..<activeCount {
+                            let i = res.activeChannelIndices[idx]
+                            let vp = res.voices.advanced(by: i)
+                            guard vp.pointee.active else { continue }
+                            let sL = res.threadScratchL[idx]
+                            let sR = res.threadScratchR[idx]
+                            let sM = res.threadScratchMono[idx]
+
+                            if i < 32 { node.spatialPush?(i, sM, toProcess) }
+                            var vol = res.channelVolumes[i]
+                            if scSource >= 0 && Int32(i) != scSource && scAmount > 0 {
+                                let duck = 1.0 - (res.sidechainPeak * scAmount)
+                                vol *= max(0.05, duck)
+                            }
+
+                            vDSP_vsma(sL, 1, &vol, res.sumL.advanced(by: samplesProcessedInBlock), 1, res.sumL.advanced(by: samplesProcessedInBlock), 1, vDSP_Length(toProcess))
+                            vDSP_vsma(sR, 1, &vol, res.sumR.advanced(by: samplesProcessedInBlock), 1, res.sumR.advanced(by: samplesProcessedInBlock), 1, vDSP_Length(toProcess))
+
+                            for b in 0..<kAuxBusCount {
+                                let sendAmt = res.sendAmounts[i * kAuxBusCount + b]
+                                if sendAmt > 0 {
+                                    var sendGain = vol * sendAmt
+                                    vDSP_vsma(sL, 1, &sendGain,
+                                              res.busL[b].advanced(by: samplesProcessedInBlock), 1,
+                                              res.busL[b].advanced(by: samplesProcessedInBlock), 1,
+                                              vDSP_Length(toProcess))
+                                    vDSP_vsma(sR, 1, &sendGain,
+                                              res.busR[b].advanced(by: samplesProcessedInBlock), 1,
+                                              res.busR[b].advanced(by: samplesProcessedInBlock), 1,
+                                              vDSP_Length(toProcess))
+                                }
+                            }
+                        }
+                    } else {
                     for idx in 0..<res.activeChannelCount {
                         let i = res.activeChannelIndices[idx]
                         let vp = res.voices.advanced(by: i)
@@ -816,7 +1306,7 @@ public final class AudioRenderNode: Sendable {
                             vDSP_maxmgv(res.scratchL, 1, &p, vDSP_Length(toProcess))
                             res.sidechainPeak = max(res.sidechainPeak, p)
                         }
-                        
+
                         // PDC: Apply per-channel delay
                         let lat = res.channelLatencies[i]
                         if lat > 0 {
@@ -824,7 +1314,7 @@ public final class AudioRenderNode: Sendable {
                             let dBufR = res.delayBuffersR[i]
                             let dMax = res.maxDelayFrames
                             var dIdx = res.delayIndices[i]
-                            
+
                             for j in 0..<toProcess {
                                 let inL = res.scratchL[j]; let inR = res.scratchR[j]
                                 dBufL[dIdx] = inL; dBufR[dIdx] = inR
@@ -834,16 +1324,16 @@ public final class AudioRenderNode: Sendable {
                             }
                             res.delayIndices[i] = dIdx
                         }
-                        
+
                         if i < 32 { node.spatialPush?(i, res.scratchMono, toProcess) }
                         var vol = res.channelVolumes[i]
-                        
+
                         // If this is NOT the source, apply ducking
                         if scSource >= 0 && Int32(i) != scSource && scAmount > 0 {
                             let duck = 1.0 - (res.sidechainPeak * scAmount)
                             vol *= max(0.05, duck) // Clamp to -26dB floor
                         }
-                        
+
                         vDSP_vsma(res.scratchL, 1, &vol, res.sumL.advanced(by: samplesProcessedInBlock), 1, res.sumL.advanced(by: samplesProcessedInBlock), 1, vDSP_Length(toProcess))
                         vDSP_vsma(res.scratchR, 1, &vol, res.sumR.advanced(by: samplesProcessedInBlock), 1, res.sumR.advanced(by: samplesProcessedInBlock), 1, vDSP_Length(toProcess))
 
@@ -863,6 +1353,7 @@ public final class AudioRenderNode: Sendable {
                                           vDSP_Length(toProcess))
                             }
                         }
+                    }
                     }
 
                     // Release sidechain peak slowly
@@ -977,7 +1468,8 @@ state.pointee.peakLevel = max(peakL, peakR)
                     state.pointee.samplesProcessed = (state.pointee.samplesProcessed + 1) % 1_000_000
 
                     let autoSnap = self.currentAutomationSnapshot()
-                    if AudioRenderNode.processTickSequencer(snap: snap, state: state, res: res, currentTick: currentTick, wrapOnEnd: false, auto: autoSnap) {
+                    let modSnap  = self.currentModSnapshot()
+                    if AudioRenderNode.processTickSequencer(snap: snap, state: state, res: res, currentTick: currentTick, wrapOnEnd: false, sampleRate: self.sampleRate, auto: autoSnap, mod: modSnap) {
                         break
                     }
 
@@ -1029,6 +1521,19 @@ state.pointee.peakLevel = max(peakL, peakR)
                 if bvol > 0 {
                     vDSP_vsma(res.busL[b], 1, &bvol, res.sumL, 1, res.sumL, 1, vDSP_Length(chunkSize))
                     vDSP_vsma(res.busR[b], 1, &bvol, res.sumR, 1, res.sumR, 1, vDSP_Length(chunkSize))
+                }
+            }
+
+            // Metronome — runs on the offline path too so exports honor the
+            // user's "render with click" preference, and so UAT can verify
+            // the trigger fired by checking the output buffer's energy.
+            if res.metronomeAmplitude > 0.001 {
+                for j in 0..<chunkSize {
+                    let val = sinf(res.metronomePhase * 0.01) * res.metronomeAmplitude
+                    res.sumL[j] += val
+                    res.sumR[j] += val
+                    res.metronomePhase    += 1.0
+                    res.metronomeAmplitude *= 0.9992
                 }
             }
 
@@ -1091,9 +1596,11 @@ state.pointee.peakLevel = max(peakL, peakR)
                     let currentTick = Int(state.pointee.samplesProcessed) % Int(max(1, state.pointee.ticksPerRow))
                     state.pointee.samplesProcessed = (state.pointee.samplesProcessed + 1) % 1_000_000
                     let autoSnap = self.currentAutomationSnapshot()
+                    let modSnap  = self.currentModSnapshot()
                     if AudioRenderNode.processTickSequencer(snap: snap, state: state, res: res,
                                                             currentTick: currentTick, wrapOnEnd: false,
-                                                            auto: autoSnap) {
+                                                            sampleRate: self.sampleRate,
+                                                            auto: autoSnap, mod: modSnap) {
                         break
                     }
                     let spt   = (self.sampleRate * 2.5) / Double(max(32, state.pointee.bpm))

@@ -99,6 +99,11 @@ public final class SessionGrid: @unchecked Sendable, Codable {
     /// integration when the playhead reaches the beat boundary.
     public var pendingLaunches: [Int: (row: Int, atBeat: Beats)] = [:]
     public var livePlayback:    [Int: Int] = [:]   // [column: row] of currently-playing cell
+    /// Project beat at which each column's live cell was launched. The render
+    /// path's loop math is `(beatNow - liveSinceBeat) modulo loopBeats`, so
+    /// keeping this stable across snapshot publishes is what keeps a launched
+    /// loop from restarting every UI tick.
+    public var liveSinceBeat: [Int: Double] = [:]
 
     /// Quantize `nowBeat` up to the next boundary for `quant`.
     public static func nextBoundary(after nowBeat: Beats, quant: LaunchQuantization) -> Beats {
@@ -139,6 +144,7 @@ public final class SessionGrid: @unchecked Sendable, Codable {
         var transitions: [(col: Int, row: Int)] = []
         for (col, pending) in pendingLaunches where pending.atBeat.value <= nowBeat.value {
             livePlayback[col] = pending.row
+            liveSinceBeat[col] = pending.atBeat.value
             transitions.append((col: col, row: pending.row))
         }
         for (col, pending) in pendingLaunches where pending.atBeat.value <= nowBeat.value {
@@ -146,6 +152,13 @@ public final class SessionGrid: @unchecked Sendable, Codable {
             _ = pending
         }
         return transitions
+    }
+
+    /// Stop a column immediately. Drops both pending and live state.
+    public func stopColumn(_ col: Int) {
+        pendingLaunches[col] = nil
+        livePlayback[col] = nil
+        liveSinceBeat[col] = nil
     }
 
     // MARK: - Serialization for .mad TOOO

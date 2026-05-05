@@ -45,6 +45,12 @@ public struct RecordingTake: Codable, Sendable, Identifiable {
     /// Whether this take is selected as the audible one in the comp lane.
     /// Comping = pick the active region from each take.
     public var isActive: Bool
+    /// Cached `UnifiedSampleBank` offset once the take's PCM has been copied
+    /// in. Filled by `TakeLane.cacheInBank(_:)`. The render path uses
+    /// `voice.trigger(offset: bankOffset, length: bankLength, ...)` to play
+    /// the take, so this cache must be populated before playback.
+    public var bankOffset: Int?
+    public var bankLength: Int
 
     public init(name: String, channelIndex: Int, sampleRate: Double,
                 startBeat: Double = 0) {
@@ -57,12 +63,50 @@ public struct RecordingTake: Codable, Sendable, Identifiable {
         self.startBeat = startBeat
         self.endBeat = nil
         self.isActive = true
+        self.bankOffset = nil
+        self.bankLength = 0
     }
 
     public var durationSamples: Int { min(samplesL.count, samplesR.count) }
     public var durationSeconds: Double {
         guard sampleRate > 0 else { return 0 }
         return Double(durationSamples) / sampleRate
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, channelIndex, sampleRate, samplesL, samplesR
+        case startBeat, endBeat, isActive
+        case bankOffset, bankLength
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id            = try c.decode(UUID.self,    forKey: .id)
+        self.name          = try c.decode(String.self,  forKey: .name)
+        self.channelIndex  = try c.decode(Int.self,     forKey: .channelIndex)
+        self.sampleRate    = try c.decode(Double.self,  forKey: .sampleRate)
+        self.samplesL      = try c.decode([Float].self, forKey: .samplesL)
+        self.samplesR      = try c.decode([Float].self, forKey: .samplesR)
+        self.startBeat     = try c.decode(Double.self,  forKey: .startBeat)
+        self.endBeat       = try c.decodeIfPresent(Double.self, forKey: .endBeat)
+        self.isActive      = try c.decode(Bool.self,    forKey: .isActive)
+        // bankOffset is runtime-only — never persist a stale offset.
+        self.bankOffset    = nil
+        self.bankLength    = try c.decodeIfPresent(Int.self, forKey: .bankLength) ?? 0
+    }
+}
+
+/// One painted comp region — selects which take plays for a slice of
+/// project beat-time. Drag-paint UI populates this list; engine reads
+/// it at row resolution.
+public struct CompRegion: Codable, Sendable, Hashable {
+    public var startBeat: Double
+    public var endBeat: Double
+    public var takeID: UUID
+    public init(startBeat: Double, endBeat: Double, takeID: UUID) {
+        self.startBeat = startBeat; self.endBeat = endBeat; self.takeID = takeID
+    }
+    public func contains(beat: Double) -> Bool {
+        beat >= startBeat && beat < endBeat
     }
 }
 
@@ -73,10 +117,16 @@ public struct RecordingTake: Codable, Sendable, Identifiable {
 public final class TakeLane: @unchecked Sendable, Codable {
     public var channelIndex: Int
     public private(set) var takes: [RecordingTake]
+    /// Comp regions painted across the timeline. When non-empty, the
+    /// active take at a given beat is the one referenced by the region
+    /// covering that beat. When empty, falls back to `activeTake`
+    /// (lane-wide selection).
+    public var regions: [CompRegion]
 
     public init(channelIndex: Int) {
         self.channelIndex = channelIndex
         self.takes = []
+        self.regions = []
     }
 
     public var activeTake: RecordingTake? {
@@ -111,9 +161,72 @@ public final class TakeLane: @unchecked Sendable, Codable {
 
     public func remove(takeID: UUID) {
         takes.removeAll { $0.id == takeID }
+        regions.removeAll { $0.takeID == takeID }
         // Re-activate the most recent if we removed the active one.
         if !takes.contains(where: \.isActive), let last = takes.last {
             setActive(takeID: last.id)
+        }
+    }
+
+    // MARK: - Comping queries
+
+    /// Take ID active at `beat` — checks regions first, falls back to
+    /// the lane-wide `activeTake`. Returns `nil` if nothing should play.
+    public func takeID(at beat: Double) -> UUID? {
+        for r in regions where r.contains(beat: beat) { return r.takeID }
+        return activeTake?.id
+    }
+
+    /// Adds a region. Overlapping existing regions are clipped or removed
+    /// so the painted region wins (last-write-wins on overlap).
+    public func paintRegion(_ region: CompRegion) {
+        var out: [CompRegion] = []
+        for r in regions {
+            if r.endBeat <= region.startBeat || r.startBeat >= region.endBeat {
+                out.append(r) // no overlap
+            } else {
+                if r.startBeat < region.startBeat {
+                    out.append(CompRegion(startBeat: r.startBeat,
+                                          endBeat: region.startBeat,
+                                          takeID: r.takeID))
+                }
+                if r.endBeat > region.endBeat {
+                    out.append(CompRegion(startBeat: region.endBeat,
+                                          endBeat: r.endBeat,
+                                          takeID: r.takeID))
+                }
+            }
+        }
+        out.append(region)
+        out.sort { $0.startBeat < $1.startBeat }
+        regions = out
+    }
+
+    /// Allocates and copies each take's PCM into the unified sample bank
+    /// so the render path can trigger voices against bank offsets. Idempotent —
+    /// already-cached takes are skipped. Call after recording finishes
+    /// (or after loading a project).
+    public func cacheInBank(_ bank: UnifiedSampleBank) {
+        for i in 0..<takes.count {
+            if takes[i].bankOffset != nil { continue }
+            let len = takes[i].durationSamples
+            guard len > 0 else { continue }
+            // Stereo interleaved L/R for the bank (matches existing samples).
+            let totalFloats = len * 2
+            guard let off = bank.reserve(count: totalFloats) else { continue }
+            // Interleave samplesL/R into the bank.
+            let dest = bank.samplePointer.advanced(by: off)
+            takes[i].samplesL.withUnsafeBufferPointer { lp in
+                takes[i].samplesR.withUnsafeBufferPointer { rp in
+                    guard let lb = lp.baseAddress, let rb = rp.baseAddress else { return }
+                    for s in 0..<len {
+                        dest[s * 2]     = lb[s]
+                        dest[s * 2 + 1] = rb[s]
+                    }
+                }
+            }
+            takes[i].bankOffset = off
+            takes[i].bankLength = len
         }
     }
 }

@@ -104,6 +104,14 @@ public final class Timeline {
     /// Atomically hands the current sequencer + instrument data to the render thread.
     /// Called whenever sequencerSnapshot or any instrument changes.
     public func publishSnapshot() {
+        // Promote any session-grid launches whose quantized atBeat has been
+        // reached. Runs at UI tick rate (~30 Hz) so the longest a launch waits
+        // beyond its quantized boundary is one tick — well under the typical
+        // bar duration at any project tempo.
+        if let grid = state.sessionGrid {
+            _ = grid.advanceLaunches(nowBeat: Beats(currentProjectBeat()))
+        }
+
         // Sync UI dict to RT slab before publishing (safe to index 0...255)
         for (id, inst) in state.instruments {
             if id >= 0 && id < 256 {
@@ -118,7 +126,10 @@ public final class Timeline {
             songLength:  state.songLength,
             volEnv:      state.volEnvEnabledPtr,
             panEnv:      state.panEnvEnabledPtr,
-            pitchEnv:    state.pitchEnvEnabledPtr))
+            pitchEnv:    state.pitchEnvEnabledPtr,
+            arrangement: state.arrangement,
+            sessionLive: Self.buildSessionLive(from: state.sessionGrid),
+            takeLanes:   Self.buildTakeLanes(from: state.takeLanes)))
 
         // PlaybackState.automationLanes uses BezierAutomationLane (UI-editor type).
         // Convert to the Core lane type that the render evaluator consumes:
@@ -136,6 +147,73 @@ public final class Timeline {
             }
         }
         renderNode?.swapAutomationSnapshot(AutomationSnapshot.build(from: perChannel))
+    }
+
+    /// Engine playhead in project beats (4 rows = 1 beat in tracker convention).
+    private func currentProjectBeat() -> Double {
+        guard let engine = audioEngine else { return 0 }
+        let s = engine.sharedStatePtr.pointee
+        let absRow = Int(s.currentPattern) * 64 + Int(s.currentEngineRow)
+        return Double(absRow) / 4.0
+    }
+
+    /// Builds per-channel comp-region snapshots. A lane with no regions and
+    /// no active take is dropped; an active take with no regions becomes a
+    /// single full-duration region anchored at its `startBeat`. Takes
+    /// without a cached `bankOffset` produce zero-length regions which the
+    /// engine ignores — caller should `cacheInBank` after recording.
+    static func buildTakeLanes(from lanes: [Int: TakeLane]) -> [TakeLaneSnapshot]? {
+        var out: [TakeLaneSnapshot] = []
+        for (ch, lane) in lanes {
+            var regions: [TakeLaneSnapshot.Region] = []
+            if !lane.regions.isEmpty {
+                for r in lane.regions {
+                    guard let take = lane.takes.first(where: { $0.id == r.takeID }) else { continue }
+                    regions.append(TakeLaneSnapshot.Region(
+                        startBeat: r.startBeat,
+                        endBeat:   r.endBeat,
+                        bankOffset: take.bankOffset ?? 0,
+                        bankLength: take.bankLength
+                    ))
+                }
+            } else if let take = lane.activeTake, take.bankLength > 0 {
+                let dur = Double(take.bankLength) / max(1, take.sampleRate) * 2.0 // beats at 120 BPM as default
+                regions.append(TakeLaneSnapshot.Region(
+                    startBeat: take.startBeat,
+                    endBeat:   take.startBeat + dur,
+                    bankOffset: take.bankOffset ?? 0,
+                    bankLength: take.bankLength
+                ))
+            }
+            if !regions.isEmpty {
+                out.append(TakeLaneSnapshot(channel: ch, regions: regions))
+            }
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    /// Builds a render-thread-safe snapshot from the SessionGrid's mutable
+    /// `livePlayback` + `liveSinceBeat` maps. Each live cell becomes one
+    /// `SessionLiveSnapshot.Cell` keyed by tracker channel; the engine
+    /// treats it as a looping clip override on that channel.
+    static func buildSessionLive(from grid: SessionGrid?) -> SessionLiveSnapshot? {
+        guard let grid, !grid.livePlayback.isEmpty else { return nil }
+        var cells: [SessionLiveSnapshot.Cell] = []
+        for (col, row) in grid.livePlayback {
+            guard let cell = grid.cell(row: row, col: col), let clip = cell.clip else { continue }
+            let since = grid.liveSinceBeat[col] ?? 0
+            cells.append(SessionLiveSnapshot.Cell(
+                channel: col,
+                liveSinceBeat: since,
+                loopBeats: max(0.001, clip.duration.value),
+                kind: clip.kind,
+                sourceIndex: clip.sourceIndex,
+                sourceLength: clip.sourceLength,
+                gainLinear: clip.gainLinear,
+                midiEvents: clip.midiEvents
+            ))
+        }
+        return SessionLiveSnapshot(cells: cells)
     }
     
     // MARK: - Tempo Overrides
