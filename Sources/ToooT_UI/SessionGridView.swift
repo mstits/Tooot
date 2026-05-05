@@ -25,7 +25,19 @@ public struct SessionGridView: View {
 
     public init(state: PlaybackState) {
         self.state = state
-        self._grid = State(initialValue: Self.loadOrSeed(state: state))
+        // Single source of truth: route the view's grid through PlaybackState
+        // so the live `livePlayback` / `liveSinceBeat` state reaches
+        // `Timeline.publishSnapshot` → `SessionLiveSnapshot` → render thread.
+        // Pre-fix the view kept its own `@State` SessionGrid which the engine
+        // never saw; clicking a cell launched into the void.
+        let g: SessionGrid
+        if let existing = state.sessionGrid {
+            g = existing
+        } else {
+            g = Self.loadOrSeed(state: state)
+            state.sessionGrid = g
+        }
+        self._grid = State(initialValue: g)
     }
 
     public var body: some View {
@@ -55,8 +67,9 @@ public struct SessionGridView: View {
                 }
             }
             .pickerStyle(.menu).controlSize(.mini).frame(width: 110)
-            Button("Stop All") { stopAll() }.controlSize(.mini)
-            Button("Save") { saveIntoState() }.controlSize(.mini)
+            .help("Launch quantization — clip launches snap to this grid")
+            Button("Stop All") { stopAll() }.controlSize(.mini).help("Stop every live column")
+            Button("Save") { saveIntoState() }.controlSize(.mini).help("Save session-grid state into the project")
         }
         .padding(.horizontal, 12).padding(.vertical, 6)
         .background(Color.black.opacity(0.6))

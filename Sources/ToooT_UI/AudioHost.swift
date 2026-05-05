@@ -207,6 +207,13 @@ public final class AudioHost {
     private var masterEQAU: LinearPhaseEQ?
     // Keep AUv3 insert plugins alive. Key is "channelIndex_pluginIndex" or similar.
     private var insertPlugins: [String: AUAudioUnit] = [:]
+    /// Read-only snapshot of currently-loaded plugin slots, keyed by the same
+    /// `<channel>_<slot>` / `<channel>_inst` / `bus<n>_<slot>` IDs that
+    /// `loadPlugin` / `loadBusPlugin` write. Used by the SwiftUI rack to
+    /// surface a "Show UI" button per loaded plugin.
+    public var loadedPluginsSnapshot: [(id: String, au: AUAudioUnit)] {
+        insertPlugins.map { ($0.key, $0.value) }
+    }
     // Keep VST3 plugins alive. Key is "channelIndex_vst3".
     private var vst3Plugins: [String: VST3Host] = [:]
     // Keep CLAP plugins alive. Key is "channelIndex_clap".

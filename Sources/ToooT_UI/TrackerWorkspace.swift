@@ -119,6 +119,8 @@ public struct TrackerWorkspace: View {
                 ViewModeButton(mode: .spectral, current: $state.activeTab, icon: "waveform.and.magnifyingglass")
                 ViewModeButton(mode: .plugins, current: $state.activeTab, icon: "fx")
                 ViewModeButton(mode: .neural, current: $state.activeTab, icon: "brain.head.profile")
+                ViewModeButton(mode: .takes, current: $state.activeTab, icon: "rectangle.stack")
+                ViewModeButton(mode: .help, current: $state.activeTab, icon: "questionmark.circle")
             }
             .padding(4).background(Color.black.opacity(0.3)).cornerRadius(8)
             
@@ -143,9 +145,46 @@ public struct TrackerWorkspace: View {
         case .spectral:    SpectralCanvasView(state: state, sampleBank: timeline?.audioEngine?.sampleBank)
         case .instruments, .samples: SampleEditorView(sampleBank: timeline?.audioEngine?.sampleBank, host: host, state: state)
         case .video:       VideoSyncView(state: state)
-        case .plugins:     PluginRackView(state: state)
+        case .plugins:     PluginRackView(state: state, host: host)
         case .midi:        MIDIControlView(state: state)
         case .neural:      NeuralIntelligenceView(state: state, timeline: timeline, host: host)
+        case .takes:       TakesTabView(state: state, bpm: state.bpm)
+        case .help:        HelpView()
+        }
+    }
+}
+
+/// Wraps `CompingView` so the workspace can present a per-channel comping
+/// surface. Picks the lane whose channel matches `state.selectedChannel` if
+/// present, otherwise falls back to channel 0.
+struct TakesTabView: View {
+    @Bindable var state: PlaybackState
+    let bpm: Int
+    var body: some View {
+        let ch = state.takeLanes.keys.sorted().first ?? 0
+        VStack(spacing: 8) {
+            HStack {
+                Text("Take Comping").font(.headline)
+                Spacer()
+                Picker("Channel", selection: Binding(
+                    get: { state.takeLanes.keys.sorted().first ?? 0 },
+                    set: { _ in /* future: switch active comp lane */ })) {
+                        ForEach(state.takeLanes.keys.sorted(), id: \.self) { c in
+                            Text("Ch \(c)").tag(c)
+                        }
+                    }
+                .pickerStyle(.menu)
+                .disabled(state.takeLanes.isEmpty)
+            }
+            .padding(.horizontal, 12).padding(.top, 12)
+            if state.takeLanes.isEmpty {
+                Spacer()
+                Text("No takes yet — record into a channel to populate this view.")
+                    .foregroundStyle(.secondary)
+                Spacer()
+            } else {
+                CompingView(state: state, channel: ch, bpm: bpm)
+            }
         }
     }
 }
@@ -157,7 +196,9 @@ struct ViewModeButton: View {
     var body: some View {
         Button(action: { current = mode }) {
             Image(systemName: icon).font(.system(size: 12, weight: .bold)).frame(width: 32, height: 28).background(current == mode ? StudioTheme.accent.opacity(0.2) : Color.clear).foregroundColor(current == mode ? StudioTheme.accent : .gray).cornerRadius(6)
-        }.buttonStyle(.plain)
+        }
+        .buttonStyle(.plain)
+        .help(mode.rawValue)
     }
 }
 

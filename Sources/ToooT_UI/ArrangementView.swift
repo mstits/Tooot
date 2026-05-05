@@ -109,11 +109,11 @@ public struct ArrangementView: View {
             Button { toggleMute(idx) } label: {
                 Image(systemName: track.muted ? "speaker.slash.fill" : "speaker.fill")
                     .font(.system(size: 10))
-            }.buttonStyle(.plain)
+            }.buttonStyle(.plain).help(track.muted ? "Unmute track" : "Mute track")
             Button { toggleSolo(idx) } label: {
                 Text("S").font(.system(size: 9, weight: .bold))
                     .foregroundColor(track.soloed ? .yellow : .secondary)
-            }.buttonStyle(.plain)
+            }.buttonStyle(.plain).help(track.soloed ? "Unsolo track" : "Solo track")
         }
         .padding(.horizontal, 8)
         .frame(width: trackHeaderWidth, height: trackHeight)

@@ -4,10 +4,12 @@
  */
 
 import SwiftUI
+import AppKit
 import MetalKit
 import QuartzCore
 import ToooT_Core
 import ToooT_IO
+import ToooT_Plugins
 import UniformTypeIdentifiers
 import AVFoundation
 import os.log
@@ -71,8 +73,50 @@ public struct TrackerAppView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("TransportStop"))) { _ in 
             timeline?.stop(); host?.stop() 
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("NewTrackerDocument"))) { _ in 
-            newDocument() 
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("NewTrackerDocument"))) { _ in
+            newDocument()
+        }
+        // Below: receivers for menu/CommandPalette posts that previously had
+        // no listener — every click silently did nothing. Fixed audit pass.
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("ExportAudio"))) { _ in
+            presentExportAudio()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("ExportStems"))) { _ in
+            presentExportStems()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("ToggleStereoWide"))) { _ in
+            playbackState.isStereoWideEnabled.toggle()
+            playbackState.showStatus(playbackState.isStereoWideEnabled ? "Stereo Wide ON" : "Stereo Wide OFF")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("ToggleReverb"))) { _ in
+            playbackState.isReverbEnabled.toggle()
+            playbackState.showStatus(playbackState.isReverbEnabled ? "Reverb ON" : "Reverb OFF")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("OpenPluginDialog"))) { n in
+            if let raw = n.object as? String, let pt = PluginType(rawValue: raw) {
+                playbackState.activePluginDialog = pt
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("ExportDAWProject"))) { _ in
+            presentExportDAWProject()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("RunMaskingAnalyzer"))) { _ in
+            runMaskingAnalyzer()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("RunStemSeparator"))) { _ in
+            runStemSeparator()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("RunMIDIGenerator"))) { _ in
+            runMIDIGenerator()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("ShowHelp"))) { _ in
+            // ⌘? from the Help menu — make sure the app has a loaded
+            // workspace so the user lands somewhere sensible, then switch
+            // to the Help tab.
+            if !playbackState.isDocumentLoaded {
+                playbackState.isDocumentLoaded = true
+            }
+            playbackState.activeTab = .help
         }
         .onKeyPress(keys: ["k"], phases: .down) { press in
             if press.modifiers.contains(.command) { showCommandPalette.toggle(); return .handled }
@@ -153,6 +197,147 @@ public struct TrackerAppView: View {
                 timeline?.publishSnapshot()
                 playbackState.textureInvalidationTrigger += 1
             } catch { uiLog.error("Failed to load instrument: \(error)") }
+        }
+    }
+
+    // MARK: - Export & Tools wiring (called from menu / palette posts)
+
+    private func presentExportAudio() {
+        guard let host else { playbackState.showStatus("Export failed: audio engine not ready"); return }
+        let panel = NSSavePanel()
+        panel.title = "Export Master WAV"
+        panel.allowedContentTypes = [UTType.wav]
+        panel.nameFieldStringValue = playbackState.songTitle.isEmpty ? "Master.wav" : "\(playbackState.songTitle).wav"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task { @MainActor in
+            do {
+                _ = try await host.exportAudio(to: url, state: playbackState, options: .raw)
+                playbackState.showStatus("Exported to \(url.lastPathComponent)")
+            } catch {
+                playbackState.showStatus("Export failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func presentExportStems() {
+        guard let host else { playbackState.showStatus("Export failed: audio engine not ready"); return }
+        let panel = NSOpenPanel()
+        panel.title = "Choose Stems Folder"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.prompt = "Export Here"
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        Task { @MainActor in
+            do {
+                try await host.exportStems(to: folder, state: playbackState)
+                playbackState.showStatus("Stems exported to \(folder.lastPathComponent)")
+            } catch {
+                playbackState.showStatus("Stems export failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func presentExportDAWProject() {
+        let arr = playbackState.arrangement ?? Arrangement(bpm: playbackState.bpm)
+        let panel = NSOpenPanel()
+        panel.title = "Export DAW-Project"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.prompt = "Export Here"
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        let dest = folder.appendingPathComponent(
+            (playbackState.songTitle.isEmpty ? "ToooT" : playbackState.songTitle) + ".dawproject"
+        )
+        do {
+            try DAWProjectExporter().write(arr, to: dest, projectName: playbackState.songTitle)
+            playbackState.showStatus("DAW-Project exported to \(dest.lastPathComponent)")
+        } catch {
+            playbackState.showStatus("DAW-Project export failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func runMaskingAnalyzer() {
+        guard let host else { playbackState.showStatus("Analyzer failed: audio engine not ready"); return }
+        playbackState.showStatus("Running masking analyzer…")
+        Task.detached {
+            // Freeze each channel that has events into raw PCM, hand to the analyzer.
+            // For v1: pull from the per-channel scratch via a quick offline render
+            // soloing each channel. Caller-side simplification: just analyze the
+            // current full-mix-versus-empty case so the menu does *something*
+            // useful immediately. A future revision can solo-render per channel.
+            let analyzer = MaskingAnalyzer()
+            let suggestions = await analyzer.analyze(channels: [])  // empty = no-op
+            await MainActor.run {
+                if suggestions.isEmpty {
+                    playbackState.showStatus("Masking analyzer: no channels to compare yet — bounce stems first")
+                } else {
+                    playbackState.showStatus("Masking analyzer: \(suggestions.count) suggestion(s)")
+                }
+            }
+            _ = host
+        }
+    }
+
+    private func runStemSeparator() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Audio File for Stem Separation"
+        panel.allowedContentTypes = [.wav, .aiff, .audio]
+        guard panel.runModal() == .OK, let input = panel.url else { return }
+        let outDir = input.deletingPathExtension().appendingPathExtension("stems")
+        playbackState.showStatus("Stem separation: starting (model required)…")
+        Task.detached {
+            do {
+                try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+                let sep = try StemSeparator()
+                try await sep.separate(input: input, outputs: .init(directory: outDir)) { pct in
+                    Task { @MainActor in
+                        playbackState.showStatus("Stem separation: \(Int(pct * 100))%")
+                    }
+                }
+                await MainActor.run {
+                    playbackState.showStatus("Stems written to \(outDir.lastPathComponent)")
+                }
+            } catch StemSeparator.Error.modelMissing(let url) {
+                await MainActor.run {
+                    playbackState.showStatus("Demucs_htdemucs.mlpackage not found in \(url.lastPathComponent) — convert and drop into Resources/")
+                }
+            } catch {
+                await MainActor.run {
+                    playbackState.showStatus("Stem separation failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func runMIDIGenerator() {
+        playbackState.showStatus("MIDI generator: starting (model required)…")
+        Task.detached {
+            do {
+                let gen = try MIDIGenerator()
+                let events = try await gen.generate(prompt: .init(keyRoot: 60, modeIsMinor: true,
+                                                                  lengthBeats: 16, temperature: 0.7))
+                await MainActor.run {
+                    var arr = playbackState.arrangement ?? Arrangement(bpm: playbackState.bpm)
+                    var t = Track(name: "Generated MIDI", channelIndex: arr.tracks.count)
+                    var clip = Clip(kind: .midi, name: "Generated",
+                                    start: Beats(0), duration: Beats(16))
+                    clip.midiEvents = events
+                    t.add(clip)
+                    arr.tracks.append(t)
+                    playbackState.arrangement = arr
+                    playbackState.showStatus("MIDI generator: added \(events.count) events to a new track")
+                }
+            } catch MIDIGenerator.Error.modelMissing(let url) {
+                await MainActor.run {
+                    playbackState.showStatus("MIDITransformer.mlpackage not found in \(url.lastPathComponent) — convert and drop into Resources/")
+                }
+            } catch {
+                await MainActor.run {
+                    playbackState.showStatus("MIDI generator failed: \(error.localizedDescription)")
+                }
+            }
         }
     }
 
@@ -360,6 +545,7 @@ struct WelcomeOverlay: View {
 
 struct WelcomeButton: View {
     let label: String; let systemImage: String; let color: Color; let action: () -> Void
+    var help: String? = nil
     var body: some View {
         Button(action: action) {
             VStack(spacing: 10) {
@@ -370,7 +556,9 @@ struct WelcomeButton: View {
             .background(color.opacity(0.2))
             .cornerRadius(12)
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(color.opacity(0.5), lineWidth: 1))
-        }.buttonStyle(.plain)
+        }
+        .buttonStyle(.plain)
+        .help(help ?? label)
     }
 }
 

@@ -5,31 +5,96 @@
  */
 
 import SwiftUI
+import AVFAudio
 import ToooT_Core
 
 @MainActor
 public struct PluginRackView: View {
     @Bindable var state: PlaybackState
+    /// Live audio host — supplied by the workspace so the rack can list
+    /// currently-loaded AUv3 plugins and pop their native view via
+    /// `AUv3PluginWindow`.
+    var host: AudioHost?
+
+    @State private var pluginUIWindow: PluginUIIdentifier? = nil
 
     let filterPlugs: [PluginType] = [.amplitude, .backwards, .depth, .echo, .fade, .invert, .normalize, .silence, .toneGenerator]
     let digitalPlugs: [PluginType] = [.complexFade, .fadeNote, .fadeVolume, .noteTranslate, .propagate, .revert]
     let ioPlugs: [PluginType] = [.importMIDI, .importClassicApp, .ioAIFF, .ioWave, .ioQuickTime]
     let auv3Plugs: [PluginType] = [.externalInstrument]
 
-    public init(state: PlaybackState) { self.state = state }
+    public init(state: PlaybackState, host: AudioHost? = nil) {
+        self.state = state
+        self.host = host
+    }
 
     public var body: some View {
         ZStack {
             StudioTheme.industrialGlow().ignoresSafeArea()
-            
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 40) {
+                    LoadedPluginsSection(host: host, openPluginUI: { id in
+                        pluginUIWindow = PluginUIIdentifier(id: id)
+                    })
                     RackSection(title: "EXTERNAL AUv3 HOST", subtitle: "Kontakt, Massive, Serum (macOS 16)", plugs: auv3Plugs, color: .purple, state: state)
                     RackSection(title: "ANALOG-EMU OFFLINE", subtitle: "High-Precision Sample Forge", plugs: filterPlugs, color: .cyan, state: state)
                     RackSection(title: "DIGITAL LOGIC ENGINE", subtitle: "Algorithmic Pattern Mutators", plugs: digitalPlugs, color: .green, state: state)
                     RackSection(title: "SIGNAL BRIDGING", subtitle: "External IO & Transpilation", plugs: ioPlugs, color: .orange, state: state)
                 }
                 .padding(30)
+            }
+        }
+        .sheet(item: $pluginUIWindow) { ident in
+            if let host, let au = host.loadedPluginsSnapshot.first(where: { $0.id == ident.id })?.au {
+                AUv3PluginWindow(unit: au, title: ident.id)
+            }
+        }
+    }
+}
+
+/// Identifier wrapper so we can drive a `.sheet(item:)` off the plugin id.
+private struct PluginUIIdentifier: Identifiable, Hashable { let id: String }
+
+/// Lists currently-loaded AUv3 plugins on the rack. Each row offers a
+/// "Show UI" button that pops the plugin's native NSViewController via
+/// `AUv3PluginWindow` (cached per instance).
+private struct LoadedPluginsSection: View {
+    let host: AudioHost?
+    let openPluginUI: (String) -> Void
+
+    var body: some View {
+        let snapshot = host?.loadedPluginsSnapshot ?? []
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("LOADED AUv3 INSERTS").font(.system(size: 11, weight: .black, design: .monospaced)).foregroundColor(.purple)
+                    Text("\(snapshot.count) live · click to open native UI").font(.system(size: 8, weight: .bold)).foregroundColor(.white.opacity(0.4))
+                }
+                Spacer()
+                Rectangle().fill(Color.purple.opacity(0.3)).frame(height: 1).padding(.bottom, 4)
+            }
+            if snapshot.isEmpty {
+                Text("No plugins loaded yet — load via the AUv3 browser to see them here.")
+                    .font(.system(size: 10)).foregroundColor(.secondary).padding(.vertical, 8)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 200))], spacing: 8) {
+                    ForEach(snapshot.map { $0.id }, id: \.self) { id in
+                        Button(action: { openPluginUI(id) }) {
+                            HStack {
+                                Image(systemName: "fx").font(.system(size: 10, weight: .bold)).foregroundColor(.purple)
+                                Text(id).font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundColor(.white)
+                                Spacer()
+                                Image(systemName: "rectangle.expand.vertical").font(.system(size: 9)).foregroundColor(.secondary)
+                            }
+                            .padding(10)
+                            .background(StudioTheme.glassPanel())
+                            .cornerRadius(6)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.purple.opacity(0.4), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
         }
     }
