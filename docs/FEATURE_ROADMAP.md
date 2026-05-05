@@ -7,16 +7,18 @@ The goal is parity with the best, not a toy. Every gap below is addressable; non
 ## Progress snapshot
 
 ```mermaid
-pie title 39-item roadmap status
-    "Shipped" : 38
-    "Scaffold / Partial" : 3
-    "Deferred with plan" : 2
+pie title 47-item roadmap status
+    "Shipped" : 41
+    "Scaffold (model required)" : 3
+    "Foundation (dep required)" : 2
+    "Deferred with plan" : 1
 ```
 
 ```mermaid
 flowchart LR
-    Today[Today<br/>38 items shipped<br/>271 UAT passes<br/>arrangement engine consumes clips<br/>linear-phase EQ in master chain<br/>plugin-param automation live] --> Next[Next release<br/>v2.0.1 cut<br/>full app cold-launch profile<br/>audio + MIDI clip render-path]
-    Next --> Later[Later<br/>realtime multi-core render<br/>localization + a11y<br/>iPad / Vision Pro out of scope]
+    Today["Today<br/>299 UAT passes / 0 fails<br/>session+arrangement+takes drive engine<br/>modulation DAG live<br/>Tools menu: stem · MIDI · masking<br/>DAW-Project export<br/>collab transport (NWBrowser+UDP)<br/>RT-multicore opt-in<br/>Help tab + tooltips"]
+    Today --> Next["Next release<br/>commit + v2.0.2 tag<br/>vendor automerge-swift<br/>vendor SwiftGit2<br/>convert Demucs / MIDI transformer to .mlpackage<br/>ambisonic B-format export<br/>capture-on-edit automation modes"]
+    Next --> Later["Later<br/>round-trip DAW-Project import<br/>localization + a11y<br/>iPad / Vision Pro out of scope"]
 ```
 
 ## Shipped
@@ -65,6 +67,19 @@ flowchart LR
 - ✅ 50-level global undo (pattern) + DSP undo (waveform)
 - ✅ JIT shell with macros (`fill`, `euclid`, `tidal`, `humanize`, `evolve`, `copy`, `fade`, …)
 - ✅ Metal-accelerated pattern grid
+- ✅ **Audio + MIDI clip render-path consumption** — `Arrangement` drives audio for every `ClipKind`; audio clips trigger one-shot voices into bank PCM, MIDI clips dispatch via shared voice trigger machinery
+- ✅ **Session-view live cells** — Ableton "session overrides arrangement" priority chain in `processTickSequencer`; pattern cells substitute the row, audio/MIDI cells loop with per-loop trigger; quantized launch advances every UI tick
+- ✅ **Take comping in the render path** — `TakeLane.regions: [CompRegion]`, `cacheInBank` allocates take PCM into the unified sample bank, render path triggers a one-shot voice at every region's `startBeat`. SwiftUI drag-paint `CompingView` on the Takes workbench tab
+- ✅ **Modulation routing DAG** — `ModSource` (LFO / sidechain peak / envelope / MIDI CC) → `ModSlot` → `ModDestination` (channel volume / pan / send / bus / master). 128-slot pre-allocated `modBuffer` in `RenderResources`, atomic `ModSnapshot` swap, evaluator stacks on automation at every row tick
+- ✅ **Realtime multi-core voice processing (opt-in)** — `RTVoiceScheduler` pthread-backed worker pool, user-interactive QoS, per-worker `DispatchSemaphore` + done-semaphore coordination. Default off; flip `EngineSharedState.realtimeMulticoreEnabled` to enable
+- ✅ **AUv3 native UI embedding** — `requestViewController` path with per-instance `NSViewController` cache (`AUv3ViewCache`), generic-parameter-list fallback for plugins without a custom UI, surfaced from the DSP Rack tab
+- ✅ **Frequency-masking analyzer** — `MaskingAnalyzer` actor, `vDSP.FFT` per-channel Hann-windowed FFT, 10-band log-spaced binning, pair-wise mean-energy detection, ranked `[MaskingSuggestion]` with confidence scoring
+- ✅ **DAW-Project XML export** — Bitwig-led MIT open interchange. Tracks, pattern/audio/MIDI clips, fades, gains, MIDI notes (paired note-on/off into note-with-duration). File ▸ Export DAW-Project
+- ✅ **P2P collaboration foundation** — `CollabSession` actor, `NWBrowser` Bonjour discovery, `NWListener` for structural sync, UDP multicast `ParamPacket` (36-byte fixed wire format) for live parameter drags
+- ✅ **Help section with support documentation** — 17-section workbench tab, sidebar nav + live search, markdown rendering. ⌘? menu shortcut. Sections: Getting Started, Keyboard Shortcuts, File Formats, Arrangement, Session, Takes & Comping, Mastering, Automation, Modulation, AUv3, Stem Separator, MIDI Generator, Masking Analyzer, DAW-Project Export, Collab, Troubleshooting, Resources
+- ✅ **Tooltips on hover** across the workbench — tab buttons, transport, session-grid actions, arrangement track headers, plugin slots, take-lane controls
+- ✅ **Tools menu** — Stem Separator (Demucs CoreML, drop `.mlpackage` to activate), Generate MIDI (transformer CoreML), Frequency-Masking Analyzer; plus Stereo-Wide / Reverb engine toggles wired through the same notification path
+- ✅ **File ▸ Export Master WAV / Stems / DAW-Project** — all wired through the same notification chain, ⌘E / ⌘⇧E shortcuts
 
 ## Core DAW gaps (must-have for pro use)
 

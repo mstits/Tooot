@@ -38,8 +38,28 @@ Project ToooT isn't just a traditional sequencer; it's a modern workstation desi
 - **Markers** — named cue points (Verse / Drop / Bridge); `seekToMarker(named:)` jumps the playhead.
 - **Time signatures** — multiple signature changes per project, persisted in the `.mad` `TOOO` chunk. Mid-song meter consumption by the render path is in progress.
 
-### Recording
-- **Take lanes** — per channel; `RecordingMode { replace, overdub, loop }`. Replace clears prior takes; overdub stacks new ones; loop captures successive passes through a region. Latest take is the active one; `setActive(takeID:)` switches between layered takes for comping.
+### Recording + comping
+- **Take lanes** — per channel; `RecordingMode { replace, overdub, loop }`. Replace clears prior takes; overdub stacks; loop captures successive passes through a region. Each take's PCM caches into `UnifiedSampleBank` via `TakeLane.cacheInBank` so the render path can trigger voices straight from the bank.
+- **Region comping** — drag horizontally on a take row in the **Takes** tab to paint that take active for the dragged span. `CompRegion` is the model; the engine triggers a one-shot voice at every region's `startBeat`. Last-write-wins on overlap.
+
+### Modulation
+- **Routing DAG** — patchable LFO / sidechain peak / envelope / MIDI CC sources → channel volume / pan / send, bus volume, master volume destinations. Bipolar slots write `[-amount, +amount]`; unipolar map sin LFOs to `[0, amount]`.
+- **Render-thread evaluator** — `evaluateModulation` runs at every row tick after automation, additively writing source × amount into the same destination fields automation touches. 128-slot mod buffer in `RenderResources.modBuffer` is pre-allocated — zero allocations on the audio path. Atomic `ModSnapshot` swap mirrors the automation pattern.
+
+### Tools (offline / actor-based)
+- **Stem Separator** — Tools ▸ Stem Separator. CoreML / Demucs htdemucs (MIT). Streaming AVAudioFile I/O, 7.8 s windows with 1 s overlap-add crossfade, ANE / GPU compute. Drop a converted `Demucs_htdemucs.mlpackage` into Resources to activate.
+- **Generate MIDI** — Tools ▸ Generate MIDI. CoreML transformer (Magenta MusicTransformer or Anticipation/Mistral-MIDI). Autoregressive sampling with temperature softmax + Magenta performance-event vocabulary decoder. Output drops as a new `.midi` arrangement clip.
+- **Frequency-Masking Analyzer** — Tools ▸ Frequency-Masking Analyzer. `vDSP.FFT`, pair-wise spectral overlap detection, ranked `[MaskingSuggestion]` with confidence scoring, recommended dB cuts mapped to the linear-phase EQ band table.
+
+### Open interchange
+- **DAW-Project export** — File ▸ Export DAW-Project. Bitwig-led MIT XML format. Tracks, pattern/audio/MIDI clips, fades, gains, MIDI notes (paired note-on/off → note-with-duration). Cubase / Studio One / Bitwig read it back.
+
+### Collaboration foundation
+- **`Network.framework` P2P** — `NWBrowser` Bonjour discovery on `_tooot._tcp.local.`, `NWListener` for structural sync, UDP multicast for fixed-size 36-byte `ParamPacket` parameter drags. LAN one-way ≈ 1–5 ms. Automerge document layer is a documented seam (vendor `automerge-swift` to enable structural CRDT sync).
+
+### Help & onboarding
+- **Help tab** — 17 sections covering Getting Started, Keyboard Shortcuts, File Formats, Arrangement, Session, Takes & Comping, Mastering, Automation, Modulation, AUv3, Stem Separator, MIDI Generator, Masking Analyzer, DAW-Project Export, Collab, Troubleshooting, Resources. Sidebar nav + live search; markdown rendering.
+- **Tooltips on hover** across every workbench tab button, transport control, session-grid action, arrangement track header, plugin slot.
 
 ### ToooTShell JIT — procedural composition
 Integrated floating console for code-driven composition:
@@ -106,15 +126,26 @@ ToooT separates the audio thread (zero-allocation, lock-free) from the UI thread
 graph TD;
     %% UI Layer
     subgraph UILayer [UI Layer · @MainActor]
-        UI_WB[SwiftUI Workbench]
+        UI_WB[SwiftUI Workbench + Tooltips]
         UI_Tracker[Tracker Grid · 120 Hz Metal]
         UI_Arr[Arrangement Timeline]
         UI_Sess[Session Clip Grid]
         UI_Auto[Automation Editor]
+        UI_Comp[Comping Canvas · drag-paint]
         UI_Spatial[Spatial Editor · Canvas]
         UI_JIT[JIT Shell]
         UI_Generative[Generative Panel]
-        UI_WB --- UI_Tracker & UI_Arr & UI_Sess & UI_Auto & UI_Spatial & UI_JIT & UI_Generative
+        UI_AUv3UI[AUv3 Plugin Window · cached NSViewController]
+        UI_Help[Help Tab · 17 sections]
+        UI_WB --- UI_Tracker & UI_Arr & UI_Sess & UI_Auto & UI_Comp & UI_Spatial & UI_JIT & UI_Generative & UI_AUv3UI & UI_Help
+    end
+
+    %% Tools Layer (offline)
+    subgraph ToolsLayer [Tools · offline / actor]
+        Tool_Stem[StemSeparator · Demucs CoreML]
+        Tool_MIDI[MIDIGenerator · Transformer CoreML]
+        Tool_Mask[MaskingAnalyzer · vDSP FFT]
+        Tool_DAWP[DAWProjectExporter · open XML]
     end
 
     %% State Layer
@@ -123,23 +154,31 @@ graph TD;
         State_Seq[SequencerData + InstrumentBank]
         State_Auto[BezierAutomationLane]
         State_Timing[TimingMap · markers + signatures]
-        State_Takes[TakeLane · per channel]
+        State_Takes[TakeLane + CompRegion]
+        State_Arr[Arrangement · clips on tracks]
+        State_Sess[SessionGrid · pending + live]
+        State_Mod[ModSlot graph]
         UI_WB <==>|two-way binding| State_PS
         State_PS --> State_Seq
         State_PS --> State_Auto
         State_PS --> State_Timing
         State_PS --> State_Takes
+        State_PS --> State_Arr
+        State_PS --> State_Sess
+        State_PS --> State_Mod
         UI_JIT -.->|AST execution| State_PS
     end
 
     %% Bridge
     subgraph BridgeLayer [Thread-safe bridges]
         Bridge_TL[Timeline · 30 Hz sync loop]
-        Bridge_Song[SongSnapshot · Atomic swap]
-        Bridge_Auto[AutomationSnapshot · Atomic swap]
+        Bridge_Song[SongSnapshot · atomic swap]
+        Bridge_Auto[AutomationSnapshot · atomic swap]
+        Bridge_Mod[ModSnapshot · atomic swap]
         State_PS --> Bridge_TL
-        Bridge_TL -->|raw pointer slab| Bridge_Song
+        Bridge_TL -->|raw pointer slab + arrangement + sessionLive + takeLanes| Bridge_Song
         Bridge_TL -->|merged Core lanes| Bridge_Auto
+        Bridge_TL -->|sources + slots| Bridge_Mod
     end
 
     %% Real-time Audio Layer
@@ -147,8 +186,13 @@ graph TD;
         Audio_RN[AudioRenderNode]
         Audio_TickSeq[processTickSequencer · row advance]
         Audio_Apply[applyAutomation · row boundary]
-        Audio_ArrCheck[Arrangement.activePatternRow]
+        Audio_Mod[evaluateModulation · stacks on automation]
+        Audio_Priority[Priority chain: session → arrangement → order list]
+        Audio_AudioMIDI[Audio + MIDI clip dispatch]
+        Audio_Take[Take comp region trigger]
+        Audio_Metro[Metronome trigger · shared offline + RT]
         Audio_Voice[SynthVoice · vDSP_vlint resampler]
+        Audio_Sched[RTVoiceScheduler · opt-in parallel voice path]
         Audio_Mix[Per-channel + per-bus vDSP_vsma]
         Audio_Buses[Aux bus inserts · 4 slots × 4 buses]
         Audio_Master[Master EQ → Stereo Wide → Reverb]
@@ -157,11 +201,20 @@ graph TD;
 
         Bridge_Song -->|consumed by| Audio_RN
         Bridge_Auto -->|consumed by| Audio_RN
+        Bridge_Mod  -->|consumed by| Audio_RN
         Audio_RN --> Audio_TickSeq
         Audio_TickSeq --> Audio_Apply
-        Audio_TickSeq --> Audio_ArrCheck
-        Audio_ArrCheck -->|clip routing| Audio_Voice
+        Audio_TickSeq --> Audio_Mod
+        Audio_TickSeq --> Audio_Priority
+        Audio_TickSeq --> Audio_AudioMIDI
+        Audio_TickSeq --> Audio_Take
+        Audio_TickSeq --> Audio_Metro
+        Audio_Priority --> Audio_Voice
+        Audio_AudioMIDI --> Audio_Voice
+        Audio_Take --> Audio_Voice
+        Audio_Voice -.->|optional parallel| Audio_Sched
         Audio_Voice --> Audio_Mix
+        Audio_Sched --> Audio_Mix
         Audio_Mix --> Audio_Buses
         Audio_Buses --> Audio_Master
         Audio_Master --> Audio_Lim
@@ -171,41 +224,94 @@ graph TD;
 
     %% Plugin Layer
     subgraph PluginLayer [Plugin hosting]
-        Plug_AU[AUv3 · per-channel + per-bus]
+        Plug_AU[AUv3 · per-channel + per-bus + master]
         Plug_CLAP[CLAP · BSD-3]
         Plug_VST3[VST3 · gated by SDK]
         Plug_Reg[pluginParamRegistry · UI-rate automation]
+        Plug_View[AUv3ViewCache · NSViewController per AU]
         Plug_AU --> Audio_Mix
         Plug_CLAP --> Audio_Mix
         Plug_VST3 --> Audio_Mix
         Plug_AU -.-> Plug_Reg
+        Plug_AU -.-> Plug_View
+        Plug_View --> UI_AUv3UI
         Plug_Reg -.-> Bridge_TL
     end
 
     %% I/O Layer
     subgraph IOLayer [I/O]
-        IO_Bank[UnifiedSampleBank · 256 MiB PCM slab]
+        IO_Bank[UnifiedSampleBank · dynamic alloc + take cache]
         IO_MAD[MADParser / MADWriter]
         IO_Spatial[SpatialManager · PHASE 3D]
+        IO_Collab[CollabSession · Bonjour + UDP ParamPacket]
+        IO_DAWP[DAWProjectExporter · XML]
         IO_Bank -->|raw PCM pointer| Audio_Voice
         IO_MAD -.->|deserialize| State_Seq
         Audio_RN -.->|spatialPush| IO_Spatial
+        State_Arr -.->|export| IO_DAWP
+        Bridge_TL -.->|broadcast / receive| IO_Collab
     end
+
+    %% Tools fan-out
+    Tool_Stem -.->|writes WAV stems| IO_Bank
+    Tool_MIDI -.->|adds .midi clip| State_Arr
+    Tool_Mask -.->|cuts EQ band| State_PS
 
     style UI_WB fill:#003f5c,stroke:#fff,stroke-width:2px,color:#fff
     style State_PS fill:#58508d,stroke:#fff,stroke-width:2px,color:#fff
     style Bridge_Song fill:#bc5090,stroke:#fff,stroke-width:2px,color:#fff
     style Bridge_Auto fill:#bc5090,stroke:#fff,stroke-width:2px,color:#fff
+    style Bridge_Mod  fill:#bc5090,stroke:#fff,stroke-width:2px,color:#fff
     style Audio_RN fill:#ff6361,stroke:#fff,stroke-width:2px,color:#fff
     style Audio_Out fill:#ffa600,stroke:#fff,stroke-width:2px,color:#fff
 ```
 
+### Tools + collaboration data flow
+
+The render thread is fenced from anything that could allocate or block. Heavy
+work — stem separation, transformer MIDI generation, masking analysis, DAW
+interchange, P2P sync — runs entirely in actors on background tasks and
+publishes back through the same `Timeline.publishSnapshot()` bridge the rest
+of the UI uses.
+
+```mermaid
+graph LR;
+    User[User] -->|menu / palette| Menu{NotificationCenter}
+    Menu -->|RunStemSeparator| Stem[StemSeparator actor]
+    Menu -->|RunMIDIGenerator| MIDI[MIDIGenerator actor]
+    Menu -->|RunMaskingAnalyzer| Mask[MaskingAnalyzer actor]
+    Menu -->|ExportDAWProject| DAWP[DAWProjectExporter]
+    Menu -->|ExportAudio / ExportStems| Export[AudioHost.exportAudio / exportStems]
+
+    Stem -->|7.8 s windows| ANE1[CoreML · ANE / GPU]
+    MIDI -->|tokens → logits → softmax sample| ANE2[CoreML · ANE / GPU]
+    Mask -->|vDSP.FFT per channel| CPU[CPU · Accelerate]
+
+    Stem -->|4× WAV writers| Disk1[Disk · stems folder]
+    MIDI -->|ClipMIDIEvent[]| Arr[Arrangement.tracks]
+    Mask -->|MaskingSuggestion[]| EQ[LinearPhaseEQ band cut]
+    DAWP -->|project.xml + metadata.xml| Disk2[Disk · .dawproject bundle]
+
+    Collab[CollabSession actor] -->|UDP multicast| Wire1[ParamPacket · 36 bytes]
+    Collab -->|TCP per peer| Wire2[Automerge change blob · seam]
+    Wire1 -->|onParam hook| Timeline[Timeline.publishSnapshot]
+    Arr --> Timeline
+    EQ --> Timeline
+    Timeline -->|atomic swap| Engine[Audio render thread]
+
+    style ANE1 fill:#bc5090,color:#fff
+    style ANE2 fill:#bc5090,color:#fff
+    style Engine fill:#ff6361,color:#fff
+    style Disk1 fill:#ffa600,color:#fff
+    style Disk2 fill:#ffa600,color:#fff
+```
+
 ### Module breakdown
 
-- **`ToooT_Core`** — zero-allocation render loop: `AudioRenderNode`, `SynthVoice`, `RenderResources`, the two atomic-snapshot bridges (`SongSnapshot`, `AutomationSnapshot`), `EngineSharedState`, `AtomicRingBuffer`, `UnifiedSampleBank`, `MasterMeter` (LUFS / true-peak / phase correlation), `MusicTheory`, `Arpeggiator`, `Arrangement` (with engine consumption), `SessionGrid`, `Automation`, `Scenes`, `Markers` + `TimingMap`, `RecordingTake` + `TakeLane`, `Fuzzer`, `StabilityMonitor`.
-- **`ToooT_UI`** — SwiftUI frontend: tracker grid (Metal 120 Hz), mixer, JIT console, waveform editor, arrangement timeline, session clip grid, three-pane automation editor, spatial editor (Canvas), generative panel, command palette, undo-history browser, crash-recovery sheet, video sync, JS scripting host, TTS via `AVSpeechSynthesizer`. Also `AudioHost` (engine wiring, plugin lifecycle, AUv3 parameter registry) and `Timeline` (MainActor 30 Hz sync loop).
-- **`ToooT_IO`** — `MADParser` / `MADWriter`, `MIDI2Manager` (MIDI 2.0 UMP + MPE dispatch), `SpatialManager` (PHASE 3D), `MADMetadataReader` + `MADThumbnail` (Quick Look / Spotlight extractors).
-- **`ToooT_Plugins`** — AUv3 hosting + bundled DSP (`ReverbPlugin`, `StereoWidePlugin`, `TruePeakLimiter`, `MultibandCompressor`, `LinearPhaseEQ`) + `MasteringExport` (TPDF dither + LUFS normalize) + `OfflineDSP` + `GPU_DSP` (Metal compute kernels).
+- **`ToooT_Core`** — zero-allocation render loop: `AudioRenderNode`, `SynthVoice`, `RenderResources`, the three atomic-snapshot bridges (`SongSnapshot`, `AutomationSnapshot`, `ModSnapshot`), `EngineSharedState`, `AtomicRingBuffer`, `UnifiedSampleBank`, `MasterMeter` (LUFS / true-peak / phase correlation), `MusicTheory`, `Arpeggiator`, `Arrangement` (with engine consumption — pattern + audio + MIDI clip dispatch), `SessionGrid` (with engine-consumed live cells), `Modulation` (LFO / sidechain / envelope / MIDI CC → channel volume / pan / send / bus / master), `Automation`, `Scenes`, `Markers` + `TimingMap`, `RecordingTake` + `TakeLane` + `CompRegion` (with bank cache), `RTVoiceScheduler` (opt-in pthread-backed parallel voice path), `Fuzzer`, `StabilityMonitor`.
+- **`ToooT_UI`** — SwiftUI frontend: tracker grid (Metal 120 Hz), mixer, JIT console, waveform editor, arrangement timeline, session clip grid, three-pane automation editor, spatial editor (Canvas), generative panel, **comping canvas** (drag-paint take regions), **AUv3 plugin window** (cached `NSViewController` via `requestViewController`), **Help tab** (17 sections with sidebar nav + search), **tooltips** across the workbench, command palette, undo-history browser, crash-recovery sheet, video sync, JS scripting host, TTS via `AVSpeechSynthesizer`. Also `AudioHost` (engine wiring, plugin lifecycle, AUv3 parameter registry) and `Timeline` (MainActor 30 Hz sync loop, threads `Arrangement` / `SessionGrid` / `TakeLane` snapshots into the engine).
+- **`ToooT_IO`** — `MADParser` / `MADWriter`, `MIDI2Manager` (MIDI 2.0 UMP + MPE dispatch), `SpatialManager` (PHASE 3D), `MADMetadataReader` + `MADThumbnail` (Quick Look / Spotlight extractors), **`CollabSession`** (`NWBrowser` Bonjour discovery + `NWListener` structural sync + UDP `ParamPacket` live tweaks), **`DAWProjectExporter`** (Bitwig-led MIT XML interchange).
+- **`ToooT_Plugins`** — AUv3 hosting + bundled DSP (`ReverbPlugin`, `StereoWidePlugin`, `TruePeakLimiter`, `MultibandCompressor`, `LinearPhaseEQ`) + `MasteringExport` (TPDF dither + LUFS normalize) + `OfflineDSP` + `GPU_DSP` (Metal compute kernels), plus **offline tool actors**: `MaskingAnalyzer` (vDSP FFT, pair-wise spectral overlap detection), `StemSeparator` (Demucs CoreML, streaming overlap-add), `MIDIGenerator` (transformer CoreML, Magenta-vocabulary autoregressive sampler).
 - **`ToooT_VST3`** — Objective-C++ bridge linking directly against Steinberg's VST3 SDK. No JUCE.
 - **`ToooT_CLAP` / `ToooT_CLAP_C`** — BSD-3-Clause CLAP plugin host. BSD-licensed ABI vendored; C loader wraps `dlopen` on `.clap` bundles; Swift layer manages instance lifecycle.
 
@@ -236,7 +342,7 @@ open ToooT.app
 
 ## Testing
 
-The repository includes a 270+ assertion User Acceptance Testing (UAT) suite covering the audio engine, mastering chain (including linear-phase EQ activation), plugin hosting, mixer routing, MIDI 2.0 / MPE dispatch, automation evaluator (engine + plugin params + tempo + markers), arrangement engine consumption, snapshot lifecycle (concurrent stress + leak verification), and a multi-second A/B comparison against `openmpt123` for tracker-format fidelity. Concurrent / serial render parity is asserted bit-exact-modulo-fp-reorder.
+The repository includes a 299-assertion User Acceptance Testing (UAT) suite covering the audio engine, mastering chain (including linear-phase EQ activation + metronome trigger on the offline path), plugin hosting, mixer routing, MIDI 2.0 / MPE dispatch, automation evaluator (engine + plugin params + tempo + markers), modulation DAG (LFO writes), arrangement engine consumption (pattern + audio + MIDI clip dispatch), session-live cell consumption, take comp regions (bank cache → region-start trigger), masking analyzer (synthetic 500 Hz mask detection), DAW-Project XML round-trip, `CollabSession.ParamPacket` wire format, `RTVoiceScheduler` parallel dispatch, snapshot lifecycle (concurrent stress + leak verification), and a multi-second A/B comparison against `openmpt123` for tracker-format fidelity. Concurrent / serial render parity is asserted bit-exact-modulo-fp-reorder.
 
 ```bash
 swift build && .build/arm64-apple-macosx/debug/UATRunner

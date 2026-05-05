@@ -4,12 +4,12 @@
 
 ```mermaid
 graph TD
-    App[ProjectToooTApp<br/>executable]
-    UI[ToooT_UI<br/>SwiftUI, Metal, AudioHost, Timeline]
-    Core[ToooT_Core<br/>AudioRenderNode, SynthVoice, EngineSharedState]
-    IO[ToooT_IO<br/>MADParser/Writer, MIDI2Manager, SpatialManager]
-    Plugins[ToooT_Plugins<br/>Reverb, StereoWide, MultibandComp, LinearPhaseEQ, TruePeakLimiter]
-    VST3[ToooT_VST3<br/>Steinberg SDK, Obj-C++]
+    App[ProjectToooTApp<br/>executable<br/>File / Tools / Help menus]
+    UI[ToooT_UI<br/>SwiftUI · Metal · AudioHost · Timeline<br/>+ Comping · AUv3 plugin window · Help tab · tooltips]
+    Core[ToooT_Core<br/>AudioRenderNode · SynthVoice · EngineSharedState<br/>+ Modulation · RTVoiceScheduler<br/>+ Arrangement / Session / Take render-path]
+    IO[ToooT_IO<br/>MADParser/Writer · MIDI2Manager · SpatialManager<br/>+ CollabSession · DAWProjectExporter]
+    Plugins[ToooT_Plugins<br/>Reverb · StereoWide · MultibandComp · LinearPhaseEQ · TruePeakLimiter<br/>+ MaskingAnalyzer · StemSeparator · MIDIGenerator]
+    VST3[ToooT_VST3<br/>Steinberg SDK · Obj-C++]
     CLAP[ToooT_CLAP<br/>BSD-3 plugin host]
     CLAPC[ToooT_CLAP_C<br/>C ABI + dlopen loader]
 
@@ -26,13 +26,13 @@ graph TD
 
 | Module | Role |
 |---|---|
-| `ToooT_Core` | Zero-allocation render loop: `AudioRenderNode`, `SynthVoice`, `RenderResources`, two atomic snapshot bridges (`SongSnapshot` + `AutomationSnapshot`), `EngineSharedState`, `AtomicRingBuffer`, `UnifiedSampleBank`, `MasterMeter` (LUFS / true-peak / phase correlation), `MusicTheory`, `Arpeggiator`, `Arrangement` (model + render-path consumption), `SessionGrid`, `Automation`, `Scenes`, `Markers` + `TimingMap`, `RecordingTake` + `TakeLane`, `Fuzzer`, `StabilityMonitor`. |
-| `ToooT_IO` | Parsers / writers (`MADParser`, `MADWriter`, `FormatTranspiler`), `MIDI2Manager` (UMP in+out, MPE dispatch, clock), `SpatialManager` (PHASE), `MADMetadataReader` + `MADThumbnail` (Quick Look / Spotlight extractors — pure Foundation + CoreGraphics). |
-| `ToooT_Plugins` | Bundled DSP units: `ReverbPlugin`, `StereoWidePlugin`, `TruePeakLimiter`, `MultibandCompressor`, `LinearPhaseEQ`, `MasteringExport`, `AUv3HostManager` (now lazy-scan via `discoverPluginsAsync`), `OfflineDSP` + `GPU_DSP`. |
+| `ToooT_Core` | Zero-allocation render loop: `AudioRenderNode`, `SynthVoice`, `RenderResources` (incl. 128-slot pre-allocated `modBuffer`), three atomic snapshot bridges (`SongSnapshot` + `AutomationSnapshot` + `ModSnapshot`), `EngineSharedState`, `AtomicRingBuffer`, `UnifiedSampleBank` (with dynamic allocator + take cache), `MasterMeter` (LUFS / true-peak / phase correlation), `MusicTheory`, `Arpeggiator`, `Arrangement` (pattern + audio + MIDI clip render-path), `SessionGrid` (with engine-consumed live cells), `Modulation` (LFO / sidechain / envelope / MIDI CC → channel volume / pan / send / bus / master), `Automation`, `Scenes`, `Markers` + `TimingMap`, `RecordingTake` + `TakeLane` + `CompRegion` (with `cacheInBank`), `RTVoiceScheduler` (opt-in pthread parallel voice path), `Fuzzer`, `StabilityMonitor`. |
+| `ToooT_IO` | Parsers / writers (`MADParser`, `MADWriter`, `FormatTranspiler`), `MIDI2Manager` (UMP in+out, MPE dispatch, clock), `SpatialManager` (PHASE), `MADMetadataReader` + `MADThumbnail` (Quick Look / Spotlight extractors — pure Foundation + CoreGraphics), `CollabSession` (`NWBrowser` Bonjour + `NWListener` structural + UDP `ParamPacket`), `DAWProjectExporter` (Bitwig MIT XML interchange). |
+| `ToooT_Plugins` | Bundled DSP units: `ReverbPlugin`, `StereoWidePlugin`, `TruePeakLimiter`, `MultibandCompressor`, `LinearPhaseEQ`, `MasteringExport`, `AUv3HostManager` (lazy-scan via `discoverPluginsAsync`), `OfflineDSP` + `GPU_DSP`. Plus offline tool actors: `MaskingAnalyzer` (vDSP FFT + pair-wise spectral overlap), `StemSeparator` (Demucs CoreML streaming overlap-add), `MIDIGenerator` (transformer CoreML autoregressive sampler). |
 | `ToooT_VST3` | Obj-C++ bridge that links directly against Steinberg's VST3 SDK. Gated behind `TOOOT_VST3_SDK_AVAILABLE`. |
 | `ToooT_CLAP` / `ToooT_CLAP_C` | BSD-3-Clause CLAP host. `_C` carries the minimal ABI header + dlopen loader; the Swift side does discovery + instance management. |
-| `ToooT_UI` | SwiftUI workbench, Metal pattern grid (120 Hz), Piano Roll with CC lanes, arrangement + session views, three-pane automation editor, spatial editor (Canvas, no Mesh shaders), generative panel, JIT shell, command palette (⌘K), undo-history browser, crash-recovery sheet, video sync, `AudioHost` (engine wiring + AUv3 parameter registry + plugin-state save/load), `Timeline` (30 Hz MainActor sync + plugin-param automation tick). |
-| `ProjectToooTApp` | App entry, multi-window scene, MenuBarExtra screen recorder, AppIntents (`OpenToooTProjectIntent`, `OpenLastAutosaveIntent`, `NewToooTProjectIntent`) + `ToooTShortcutsProvider`. |
+| `ToooT_UI` | SwiftUI workbench, Metal pattern grid (120 Hz), Piano Roll with CC lanes, arrangement + session views, three-pane automation editor, comping canvas (drag-paint take regions), AUv3 plugin window (cached `NSViewController` via `requestViewController`), Help tab (17 sections + sidebar + search), tooltips across the workbench, spatial editor (Canvas, no Mesh shaders), generative panel, JIT shell, command palette (⌘K), undo-history browser, crash-recovery sheet, video sync, `AudioHost` (engine wiring + AUv3 parameter registry + plugin-state save/load + loaded-plugin enumerator), `Timeline` (30 Hz MainActor sync + plugin-param automation tick + arrangement / session-live / take-lane snapshot capture). |
+| `ProjectToooTApp` | App entry, multi-window scene, MenuBarExtra screen recorder, File menu (Open / Export Master WAV / Export Stems / Export DAW-Project), Tools menu (Stem Separator / MIDI Generator / Masking Analyzer / Stereo-Wide / Reverb), Help menu (⌘? → ToooT Help / Keyboard Shortcuts / Troubleshooting), AppIntents (`OpenToooTProjectIntent`, `OpenLastAutosaveIntent`, `NewToooTProjectIntent`) + `ToooTShortcutsProvider`. |
 
 ## Thread model
 
@@ -50,18 +50,29 @@ The single legal write path from UI to engine is `AudioRenderNode.swapSnapshot(_
 
 ```mermaid
 flowchart TD
-    A[AUInternalRenderBlock called] --> B[Load snapshots<br/>Atomic.load: song + automation]
+    A[AUInternalRenderBlock called] --> B[Load snapshots<br/>Atomic.load: song + automation + mod]
     B --> C[Drain MIDI event ringbuffer<br/>dispatch note-on/off to voices]
     C --> D{Per-tick loop<br/>while samples < frames}
-    D -->|tick| E[processTickSequencer<br/>row advance · auto · effects]
+    D -->|tick| E[processTickSequencer<br/>row advance · auto · mod · effects]
     E --> E1{currentTick == 0?}
+    E1 -->|yes| F0[Priority chain:<br/>session live → arrangement → order list]
     E1 -->|yes| F1[applyAutomation<br/>master.volume / tempo.bpm /<br/>ch.N.volume·pan·send.B / bus.B.volume]
-    E1 -->|yes| F2[Arrangement.activePatternRow?<br/>override per-channel event lookup]
-    F1 --> F3[Build activeChannelIndices]
-    F2 --> F3
+    E1 -->|yes| FM[evaluateModulation<br/>LFO / sidechain / env / CC<br/>→ stack on automation]
+    E1 -->|yes| FA[Audio + MIDI clip dispatch<br/>arrangement + session live cells]
+    E1 -->|yes| FT[Take comp region trigger<br/>region.startBeat in row window]
+    E1 -->|yes| FE[Metronome trigger]
+    F0 --> F3
+    F1 --> F3
+    FM --> F3
+    FA --> F3
+    FT --> F3
+    FE --> F3
+    F3[Build activeChannelIndices]
     E1 -->|no| F3
     F3 --> G[Per active channel:<br/>voice.process → scratchL/R/mono<br/>vDSP_vlint fast path / scalar Hermite]
+    G -.->|optional| GS[RTVoiceScheduler<br/>parallel voice path]
     G --> H[Sidechain peak · PDC delay ·<br/>spatialPush → PHASE]
+    GS --> H
     H --> I[vDSP_vsma into sumL/sumR ·<br/>aux bus accumulation per send]
     I --> J[Metronome tone sum]
     J --> D
@@ -82,33 +93,41 @@ Two parallel atomic snapshots ride the same pattern:
 - **`SongSnapshot`** — events, instruments, order list, song length, envelope flags, optional `Arrangement`. Raw-pointer-heavy value type wrapped by `SnapshotBox` so `Unmanaged` retain / release works. `_snapshotPtr: Atomic<UInt>` holds the bitPattern of the current box.
 - **`AutomationSnapshot`** — final class holding `[String: AutomationLane]`. Built by `Timeline.publishSnapshot` from `PlaybackState.automationLanes` (UI-side `BezierAutomationLane` values converted inline). `_automationPtr: Atomic<UInt>` is its sibling.
 
-Both ring buffers — `deallocationQueue` (capacity 2048) and `automationDealloc` (capacity 2048) — drain only on the MainActor via `processDeallocations`. The 2048-slot capacity is sized to absorb realistic main-thread bursts (UI drag at 60 Hz between 30 Hz Timeline drains accumulates ~2 entries; project load is a handful) with multiple orders of magnitude of headroom.
+All three ring buffers — `deallocationQueue`, `automationDealloc`, `modDealloc` (each capacity 2048) — drain only on the MainActor via `processDeallocations`. The 2048-slot capacity absorbs realistic main-thread bursts (UI drag at 60 Hz between 30 Hz Timeline drains accumulates ~2 entries; project load is a handful) with multiple orders of magnitude of headroom.
 
 ```mermaid
 sequenceDiagram
     participant UI as UI thread
     participant SongAtom as _snapshotPtr<br/>(Atomic&lt;UInt&gt;)
     participant AutoAtom as _automationPtr<br/>(Atomic&lt;UInt&gt;)
-    participant SongQ as deallocationQueue<br/>(2048 slots)
-    participant AutoQ as automationDealloc<br/>(2048 slots)
+    participant ModAtom as _modPtr<br/>(Atomic&lt;UInt&gt;)
+    participant SongQ as deallocationQueue
+    participant AutoQ as automationDealloc
+    participant ModQ as modDealloc
     participant Audio as Audio thread
 
     UI->>UI: PlaybackState changed
-    UI->>UI: Build SongSnapshot · AutomationSnapshot
-    UI->>SongAtom: exchange(new song raw)
-    SongAtom-->>UI: old raw
+    UI->>UI: Build SongSnapshot (events + arrangement + sessionLive + takeLanes)
+    UI->>UI: Build AutomationSnapshot · ModSnapshot
+    UI->>SongAtom: exchange(new)
+    SongAtom-->>UI: old
     UI->>SongQ: push(old)
-    UI->>AutoAtom: exchange(new auto raw)
-    AutoAtom-->>UI: old raw
+    UI->>AutoAtom: exchange(new)
+    AutoAtom-->>UI: old
     UI->>AutoQ: push(old)
+    UI->>ModAtom: exchange(new)
+    ModAtom-->>UI: old
+    UI->>ModQ: push(old)
 
     Audio->>SongAtom: load(acquire)
     Audio->>AutoAtom: load(acquire)
+    Audio->>ModAtom: load(acquire)
     Audio->>Audio: retain song · use · release
-    Audio->>Audio: takeUnretainedValue auto · iterate lanes
+    Audio->>Audio: takeUnretainedValue auto / mod · iterate lanes / slots
 
     UI->>SongQ: processDeallocations
     UI->>AutoQ: processDeallocations
+    UI->>ModQ: processDeallocations
 ```
 
 ## Memory ownership
@@ -142,23 +161,38 @@ Positions are stored on `PlaybackState.channelPositions: [Int: SIMD3<Float>]` (m
 
 The spatial editor (`MetalSpatialView`) is a pure SwiftUI Canvas top-down view: listener glyph at center, draggable channel dots distributed around them at 2 m default radius (so first-launch users see populated content). Earlier Mesh-shader pipeline was abandoned — it required Apple GPU family 7+ (silently failed on base M1) and rendered as a black screen.
 
-## Arrangement consumption
+## Playback priority chain
 
-`SongSnapshot.arrangement: Arrangement?` is the optional handle. When non-nil, `processTickSequencer`'s per-channel event lookup defers to `Arrangement.activePatternRow(forChannel:atBeat:)` — if a pattern clip is active for the channel's `channelIndex`, the engine reads events from that clip's source pattern at the correct row offset. Channels with no active clip fall through to classic order-list pattern-grid playback, so existing tracker projects play unchanged.
+Each row tick resolves dispatch in a strict priority order — matches the Ableton "session overrides arrangement" rule. `SongSnapshot` carries three optional handles:
+
+- `sessionLive: SessionLiveSnapshot?` — RT-safe immutable cells captured at publish time from `SessionGrid.livePlayback` + `liveSinceBeat`. Pattern cells override the row; audio/MIDI cells loop with per-loop trigger.
+- `arrangement: Arrangement?` — pattern clips override the order list; audio + MIDI clips dispatch additively in a separate per-channel pass.
+- `takeLanes: [TakeLaneSnapshot]?` — comp regions trigger a one-shot voice from the take's cached `bankOffset` / `bankLength` whenever the playhead crosses `region.startBeat`.
 
 ```mermaid
 flowchart LR
-    Snap[SongSnapshot.arrangement] --> Lookup{activePatternRow<br/>for channel ch<br/>at beat?}
-    Lookup -->|active clip| ClipRow[clip.sourceIndex × 64<br/>+ rowInClip]
-    Lookup -->|no clip| GridRow[orderList currentOrder × 64<br/>+ currentEngineRow]
-    ClipRow --> Lookup2[snap.events at row × kMaxChannels + ch]
-    GridRow --> Lookup2
-    Lookup2 --> Voice[trigger SynthVoice]
+    Tick[Row tick · processTickSequencer] --> S1{Session live cell<br/>on channel?}
+    S1 -->|pattern cell| OverlayRow[cell.sourceIndex × 64<br/>+ row in loop]
+    S1 -->|none| S2{Arrangement<br/>active pattern<br/>clip?}
+    S2 -->|active clip| ClipRow[clip.sourceIndex × 64<br/>+ rowInClip]
+    S2 -->|no clip| GridRow[orderList currentOrder × 64<br/>+ currentEngineRow]
+
+    OverlayRow --> Events[snap.events at row × kMaxChannels + ch]
+    ClipRow    --> Events
+    GridRow    --> Events
+    Events     --> Voice[trigger SynthVoice]
+
+    Tick --> AudioMIDI[Arrangement.audioClipsStarting / midiEvents<br/>per channel]
+    AudioMIDI --> Voice
+    Tick --> Session2[SessionLive .audio / .midi cells<br/>per loop boundary]
+    Session2 --> Voice
+    Tick --> Takes[TakeLane comp regions<br/>region.startBeat in row window]
+    Takes --> Voice
 ```
 
-Tracker convention: 4 rows = 1 beat, 64 rows = 1 pattern, 16 beats per pattern. Beats inside a clip wrap modulo 64 so long clips loop their source pattern. Honors `track.muted` / `track.soloed` (any soloed track makes others fall silent).
+Tracker convention: 4 rows = 1 beat, 64 rows = 1 pattern, 16 beats per pattern. Pattern clips wrap modulo 64 so long clips loop. Audio cells trigger every loop; MIDI cells dispatch beat-aligned `ClipMIDIEvent`s. Honors `track.muted` / `track.soloed` and `cell.muted`.
 
-Audio (`.audio`) and MIDI (`.midi`) clip kinds are still pending — pattern clips are the v1.
+Modulation (`ModSnapshot.evaluateModulation`) and metronome triggering both run inside `processTickSequencer` — shared between the realtime `renderBlock` and the offline `renderOffline` so exports honor the click and modulation lands identically in both paths.
 
 ## Plugin hosting
 
