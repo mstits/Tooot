@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import AVFAudio
 import Accelerate
+import Synchronization
 import ToooT_Core
 import ToooT_IO
 import ToooT_UI
@@ -1390,6 +1391,392 @@ func testArrangementConsumption() {
 MainActor.assumeIsolated { testArrangementConsumption() }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// 62. Arrangement engine consumption — .audio + .midi clips drive playback
+// ─────────────────────────────────────────────────────────────────────────────
+print("\n── 62. Arrangement Audio + MIDI Clip Dispatch ──────────────────────")
+@MainActor
+func testAudioMIDIClipConsumption() {
+    let evSlab = UnsafeMutablePointer<TrackerEvent>.allocate(capacity: kMaxChannels * 64 * 100)
+    evSlab.initialize(repeating: .empty, count: kMaxChannels * 64 * 100)
+    defer { evSlab.deallocate() }
+    let envSlab = UnsafeMutablePointer<Int32>.allocate(capacity: 256)
+    envSlab.initialize(repeating: 0, count: 256)
+    defer { envSlab.deallocate() }
+    let instSlab = UnsafeMutablePointer<Instrument>.allocate(capacity: 256)
+    instSlab.initialize(repeating: Instrument(), count: 256)
+    defer { instSlab.deallocate() }
+    // Instrument 7 — used by the MIDI clip path. Single region so MIDI noteOn
+    // resolves to a real SampleRegion.
+    var inst = Instrument()
+    inst.setSingleRegion(SampleRegion(offset: 0, length: 100_000))
+    instSlab[7] = inst
+
+    // Arrangement: ch0 has an audio clip starting at beat 0 (length 4 beats);
+    // ch1 has a midi clip with a noteOn at beat 0 and a noteOff at beat 2.
+    let arr = Arrangement(bpm: 120)
+    var trackA = Track(name: "Audio", channelIndex: 0)
+    trackA.add(Clip(kind: .audio, name: "Hit",
+                    start: Beats(0), duration: Beats(4),
+                    sourceIndex: 0, sourceLength: 50_000,
+                    gainLinear: 0.8))
+    arr.tracks.append(trackA)
+
+    var trackM = Track(name: "MIDI", channelIndex: 1)
+    var midiClip = Clip(kind: .midi, name: "Lead",
+                        start: Beats(0), duration: Beats(4))
+    midiClip.midiEvents = [
+        ClipMIDIEvent(beatOffset: 0.0, kind: .noteOn,  note: 69, velocity: 100, instrument: 7),
+        ClipMIDIEvent(beatOffset: 2.0, kind: .noteOff, note: 69, velocity: 0,   instrument: 7),
+    ]
+    trackM.add(midiClip)
+    arr.tracks.append(trackM)
+
+    let cd = AudioComponentDescription(
+        componentType: kAudioUnitType_Generator, componentSubType: 0x54643632,
+        componentManufacturer: 0x4170706c, componentFlags: 0, componentFlagsMask: 0)
+    AUAudioUnit.registerSubclass(AudioEngine.self, as: cd, name: "ToooT-Probe62", version: 1)
+    guard let au = try? AudioEngine(componentDescription: cd, options: [], sampleRate: 44100) else {
+        assert(false, "AudioEngine inits"); return
+    }
+    try? au.allocateRenderResources()
+    let st = au.sharedStatePtr
+    st.pointee.bpm = 120; st.pointee.ticksPerRow = 6; st.pointee.isPlaying = 1
+
+    let snap = SongSnapshot(
+        events: evSlab, instruments: instSlab,
+        orderList: [0], songLength: 1,
+        volEnv: envSlab, panEnv: envSlab, pitchEnv: envSlab,
+        arrangement: arr)
+
+    let buf  = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
+    buf.initialize(repeating: 0, count: 8192); defer { buf.deallocate() }
+    let buf2 = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
+    buf2.initialize(repeating: 0, count: 8192); defer { buf2.deallocate() }
+
+    // Render ~2048 frames — at 120 BPM / 44.1 kHz that's ~93 ms, well past row 0
+    // boundary and into the body of beat 0 for both clips.
+    _ = au.renderNode.renderOffline(frames: 2048, snap: snap,
+                                    state: st, bufferL: buf, bufferR: buf2)
+    let ch0AfterStart = au.renderNode.resources.voices[0].active
+    let ch1AfterStart = au.renderNode.resources.voices[1].active
+
+    assert(ch0AfterStart == true,
+           "Audio clip onset → ch0 voice triggers from arrangement (active=\(ch0AfterStart))")
+    assert(ch1AfterStart == true,
+           "MIDI clip noteOn at beat 0 → ch1 voice triggers (active=\(ch1AfterStart))")
+
+    // Continue rendering until past beat 4 (end of both clips). At 120 BPM,
+    // 4 beats = 2 seconds = 88_200 frames at 44.1 kHz. Audio clip end and MIDI
+    // noteOff at beat 2 should both deactivate their channels.
+    let bigBuf  = UnsafeMutablePointer<Float>.allocate(capacity: 96_000)
+    bigBuf.initialize(repeating: 0, count: 96_000); defer { bigBuf.deallocate() }
+    let bigBuf2 = UnsafeMutablePointer<Float>.allocate(capacity: 96_000)
+    bigBuf2.initialize(repeating: 0, count: 96_000); defer { bigBuf2.deallocate() }
+    _ = au.renderNode.renderOffline(frames: 96_000, snap: snap,
+                                    state: st, bufferL: bigBuf, bufferR: bigBuf2)
+    let ch0AfterEnd = au.renderNode.resources.voices[0].active
+    let ch1AfterEnd = au.renderNode.resources.voices[1].active
+    assert(ch0AfterEnd == false,
+           "Audio clip end at beat 4 → ch0 voice silenced (active=\(ch0AfterEnd))")
+    assert(ch1AfterEnd == false,
+           "MIDI noteOff at beat 2 → ch1 voice silenced (active=\(ch1AfterEnd))")
+    print("  ch0 audio: start=\(ch0AfterStart) end=\(ch0AfterEnd); ch1 midi: start=\(ch1AfterStart) end=\(ch1AfterEnd)")
+}
+MainActor.assumeIsolated { testAudioMIDIClipConsumption() }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 64. Session-live cell consumption — render path picks up pending launch
+// ─────────────────────────────────────────────────────────────────────────────
+print("\n── 64. Session-Live Cell Dispatch ──────────────────────────────────")
+@MainActor
+func testSessionLiveConsumption() {
+    let evSlab = UnsafeMutablePointer<TrackerEvent>.allocate(capacity: kMaxChannels * 64 * 100)
+    evSlab.initialize(repeating: .empty, count: kMaxChannels * 64 * 100)
+    defer { evSlab.deallocate() }
+    let envSlab = UnsafeMutablePointer<Int32>.allocate(capacity: 256)
+    envSlab.initialize(repeating: 0, count: 256); defer { envSlab.deallocate() }
+    let instSlab = UnsafeMutablePointer<Instrument>.allocate(capacity: 256)
+    instSlab.initialize(repeating: Instrument(), count: 256); defer { instSlab.deallocate() }
+    var inst = Instrument()
+    inst.setSingleRegion(SampleRegion(offset: 0, length: 100_000))
+    instSlab[1] = inst
+
+    // Stamp a noteOn into pattern 7 row 0 channel 3.
+    let evIdx = (7 * 64 + 0) * kMaxChannels + 3
+    evSlab[evIdx] = TrackerEvent(type: .noteOn, channel: 3, instrument: 1,
+                                  value1: 440, value2: 0.5)
+
+    // Build a SessionLiveSnapshot with a pattern cell on channel 3 → pattern 7.
+    let live = SessionLiveSnapshot(cells: [
+        SessionLiveSnapshot.Cell(channel: 3, liveSinceBeat: 0,
+                                  loopBeats: 16, kind: .pattern,
+                                  sourceIndex: 7, sourceLength: 0,
+                                  gainLinear: 1.0, midiEvents: [])
+    ])
+
+    let cd = AudioComponentDescription(
+        componentType: kAudioUnitType_Generator, componentSubType: 0x54643634,
+        componentManufacturer: 0x4170706c, componentFlags: 0, componentFlagsMask: 0)
+    AUAudioUnit.registerSubclass(AudioEngine.self, as: cd, name: "ToooT-Probe64", version: 1)
+    guard let au = try? AudioEngine(componentDescription: cd, options: [], sampleRate: 44100) else {
+        assert(false, "AudioEngine inits"); return
+    }
+    try? au.allocateRenderResources()
+    let st = au.sharedStatePtr
+    st.pointee.bpm = 120; st.pointee.ticksPerRow = 6; st.pointee.isPlaying = 1
+
+    let snap = SongSnapshot(
+        events: evSlab, instruments: instSlab,
+        orderList: [0], songLength: 1,
+        volEnv: envSlab, panEnv: envSlab, pitchEnv: envSlab,
+        arrangement: nil, sessionLive: live)
+
+    let buf  = UnsafeMutablePointer<Float>.allocate(capacity: 4096)
+    buf.initialize(repeating: 0, count: 4096); defer { buf.deallocate() }
+    let buf2 = UnsafeMutablePointer<Float>.allocate(capacity: 4096)
+    buf2.initialize(repeating: 0, count: 4096); defer { buf2.deallocate() }
+    _ = au.renderNode.renderOffline(frames: 2048, snap: snap,
+                                    state: st, bufferL: buf, bufferR: buf2)
+    let ch3 = au.renderNode.resources.voices[3].active
+    assert(ch3 == true,
+           "Session-live pattern cell on channel 3 → engine triggers pattern 7 events (active=\(ch3))")
+    print("  ch3 active=\(ch3)")
+}
+MainActor.assumeIsolated { testSessionLiveConsumption() }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 65. Take comping — bank cache + region region trigger
+// ─────────────────────────────────────────────────────────────────────────────
+print("\n── 65. Take Comping Render Path ────────────────────────────────────")
+@MainActor
+func testTakeComping() {
+    let cd = AudioComponentDescription(
+        componentType: kAudioUnitType_Generator, componentSubType: 0x54643635,
+        componentManufacturer: 0x4170706c, componentFlags: 0, componentFlagsMask: 0)
+    AUAudioUnit.registerSubclass(AudioEngine.self, as: cd, name: "ToooT-Probe65", version: 1)
+    guard let au = try? AudioEngine(componentDescription: cd, options: [], sampleRate: 44100) else {
+        assert(false, "AudioEngine inits"); return
+    }
+    try? au.allocateRenderResources()
+    let st = au.sharedStatePtr
+    st.pointee.bpm = 120; st.pointee.ticksPerRow = 6; st.pointee.isPlaying = 1
+
+    let lane = TakeLane(channelIndex: 5)
+    var t = RecordingTake(name: "T1", channelIndex: 5, sampleRate: 44100, startBeat: 0)
+    t.samplesL = Array(repeating: 0.5, count: 22_050)
+    t.samplesR = Array(repeating: 0.5, count: 22_050)
+    lane.addTake(t)
+    lane.cacheInBank(au.renderNode.sampleBank)
+    assert(lane.takes.first?.bankOffset != nil, "Take cached into UnifiedSampleBank")
+    assert(lane.takes.first?.bankLength == 22_050, "Cached take length matches sample count")
+
+    let bo = lane.takes.first!.bankOffset!
+    let bl = lane.takes.first!.bankLength
+    lane.paintRegion(CompRegion(startBeat: 0, endBeat: 4, takeID: t.id))
+
+    let lanes = [TakeLaneSnapshot(channel: 5, regions: [
+        TakeLaneSnapshot.Region(startBeat: 0, endBeat: 4, bankOffset: bo, bankLength: bl)
+    ])]
+
+    let evSlab = UnsafeMutablePointer<TrackerEvent>.allocate(capacity: kMaxChannels * 64 * 100)
+    evSlab.initialize(repeating: .empty, count: kMaxChannels * 64 * 100); defer { evSlab.deallocate() }
+    let envSlab = UnsafeMutablePointer<Int32>.allocate(capacity: 256)
+    envSlab.initialize(repeating: 0, count: 256); defer { envSlab.deallocate() }
+    let instSlab = UnsafeMutablePointer<Instrument>.allocate(capacity: 256)
+    instSlab.initialize(repeating: Instrument(), count: 256); defer { instSlab.deallocate() }
+
+    let snap = SongSnapshot(
+        events: evSlab, instruments: instSlab,
+        orderList: [0], songLength: 1,
+        volEnv: envSlab, panEnv: envSlab, pitchEnv: envSlab,
+        takeLanes: lanes)
+
+    let buf  = UnsafeMutablePointer<Float>.allocate(capacity: 4096)
+    buf.initialize(repeating: 0, count: 4096); defer { buf.deallocate() }
+    let buf2 = UnsafeMutablePointer<Float>.allocate(capacity: 4096)
+    buf2.initialize(repeating: 0, count: 4096); defer { buf2.deallocate() }
+    _ = au.renderNode.renderOffline(frames: 2048, snap: snap,
+                                    state: st, bufferL: buf, bufferR: buf2)
+    let ch5 = au.renderNode.resources.voices[5].active
+    assert(ch5 == true,
+           "Comp region start at beat 0 triggers ch5 voice from bank PCM (active=\(ch5))")
+    print("  ch5 active=\(ch5); bankOffset=\(bo); bankLength=\(bl)")
+}
+MainActor.assumeIsolated { testTakeComping() }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 66. Modulation evaluator — LFO modulates channel volume
+// ─────────────────────────────────────────────────────────────────────────────
+print("\n── 66. Modulation DAG ──────────────────────────────────────────────")
+@MainActor
+func testModulationDAG() {
+    let cd = AudioComponentDescription(
+        componentType: kAudioUnitType_Generator, componentSubType: 0x54643636,
+        componentManufacturer: 0x4170706c, componentFlags: 0, componentFlagsMask: 0)
+    AUAudioUnit.registerSubclass(AudioEngine.self, as: cd, name: "ToooT-Probe66", version: 1)
+    guard let au = try? AudioEngine(componentDescription: cd, options: [], sampleRate: 44100) else {
+        assert(false, "AudioEngine inits"); return
+    }
+    try? au.allocateRenderResources()
+    let st = au.sharedStatePtr
+    st.pointee.bpm = 120; st.pointee.ticksPerRow = 6; st.pointee.isPlaying = 1
+
+    // 2 Hz LFO modulating channel 0 volume by ±0.3 (bipolar).
+    let mod = ModSnapshot(
+        sources: [ModSource(kind: .lfo, param: Float(2.0).bitPattern)],
+        slots: [ModSlot(sourceIndex: 0, destinationKind: .channelVolume,
+                        destinationIndex: 0, amount: 0.3, bipolar: true)]
+    )
+    au.renderNode.swapModSnapshot(mod)
+
+    // Capture channel 0 volume before vs after a few render ticks; expect
+    // the LFO to have moved it off the initial value.
+    let initialVol = au.renderNode.resources.channelVolumes[0]
+    let evSlab = UnsafeMutablePointer<TrackerEvent>.allocate(capacity: kMaxChannels * 64 * 100)
+    evSlab.initialize(repeating: .empty, count: kMaxChannels * 64 * 100); defer { evSlab.deallocate() }
+    let envSlab = UnsafeMutablePointer<Int32>.allocate(capacity: 256)
+    envSlab.initialize(repeating: 0, count: 256); defer { envSlab.deallocate() }
+    let instSlab = UnsafeMutablePointer<Instrument>.allocate(capacity: 256)
+    instSlab.initialize(repeating: Instrument(), count: 256); defer { instSlab.deallocate() }
+    let snap = SongSnapshot(events: evSlab, instruments: instSlab,
+                             orderList: [0], songLength: 1,
+                             volEnv: envSlab, panEnv: envSlab, pitchEnv: envSlab)
+    let buf  = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
+    buf.initialize(repeating: 0, count: 8192); defer { buf.deallocate() }
+    let buf2 = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
+    buf2.initialize(repeating: 0, count: 8192); defer { buf2.deallocate() }
+    _ = au.renderNode.renderOffline(frames: 8192, snap: snap,
+                                    state: st, bufferL: buf, bufferR: buf2)
+    let afterVol = au.renderNode.resources.channelVolumes[0]
+    assert(afterVol != initialVol,
+           "LFO mod slot moved channel 0 volume off initial \(initialVol) (now \(afterVol))")
+    print("  ch0 vol: \(initialVol) → \(afterVol)")
+}
+MainActor.assumeIsolated { testModulationDAG() }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 67. MaskingAnalyzer — detects 500 Hz masker over a 500 Hz quiet sine
+// ─────────────────────────────────────────────────────────────────────────────
+print("\n── 67. MaskingAnalyzer ─────────────────────────────────────────────")
+// `Task.detached` so the analyzer runs off-main; we then block the main
+// thread with the dispatch group. If we used a plain `Task { ... }`, the
+// inherited @MainActor isolation would make `g.wait()` deadlock.
+do {
+    let g = DispatchGroup()
+    g.enter()
+    Task.detached {
+        let sampleRate = 44_100.0
+        let duration  = 4.0
+        let n = Int(sampleRate * duration)
+        func sine(freq: Double, amp: Float) -> [Float] {
+            var out = [Float](repeating: 0, count: n)
+            let twopi = 2.0 * .pi
+            for i in 0..<n { out[i] = amp * Float(sin(twopi * freq * Double(i) / sampleRate)) }
+            return out
+        }
+        let loud  = sine(freq: 500, amp: 0.9)
+        let quiet = sine(freq: 500, amp: 0.05)
+
+        let analyzer = MaskingAnalyzer()
+        let suggestions = await analyzer.analyze(channels: [
+            MaskingAnalyzer.ChannelPCM(channel: 0, samples: loud,  sampleRate: sampleRate),
+            MaskingAnalyzer.ChannelPCM(channel: 1, samples: quiet, sampleRate: sampleRate),
+        ])
+        assert(!suggestions.isEmpty, "MaskingAnalyzer surfaces ≥1 suggestion for 500 Hz mask")
+        let masking500 = suggestions.first { $0.maskingChannel == 0 && $0.maskedChannel == 1 && abs($0.bandCenterHz - 500) < 1 }
+        assert(masking500 != nil, "Suggestion correctly identifies ch0 → ch1 masking at 500 Hz")
+        if let s = masking500 {
+            print("  ch\(s.maskingChannel) → ch\(s.maskedChannel) at \(Int(s.bandCenterHz)) Hz: cut \(String(format: "%.1f", s.suggestedDB)) dB (conf \(String(format: "%.2f", s.confidence)))")
+        }
+        g.leave()
+    }
+    g.wait()
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 68. DAW-Project XML export — round-trip basic structure
+// ─────────────────────────────────────────────────────────────────────────────
+print("\n── 68. DAW-Project XML Export ──────────────────────────────────────")
+do {
+    let arr = Arrangement(bpm: 124)
+    var t = Track(name: "Drums", channelIndex: 0)
+    t.add(Clip(kind: .pattern, name: "Verse", start: Beats(0), duration: Beats(4), sourceIndex: 5))
+    t.add(Clip(kind: .audio,   name: "Hit",   start: Beats(4), duration: Beats(2),
+               sourceIndex: 1024, sourceLength: 22_050, gainLinear: 0.8))
+    arr.tracks.append(t)
+
+    let xml = DAWProjectExporter().exportXML(arr, projectName: "TestProj")
+    assert(xml.contains("<Tempo value=\"124\""),     "DAW-Project XML carries tempo")
+    assert(xml.contains("name=\"Drums\""),            "Track name serialised")
+    assert(xml.contains("type=\"midi\""),             "Pattern clip exported as midi type")
+    assert(xml.contains("type=\"audio\""),            "Audio clip exported as audio type")
+    assert(xml.contains("<PatternRef index=\"5\"/>"), "Pattern clip references source index 5")
+    print("  exported \(xml.count)-byte XML with 1 track / 2 clips")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 69. CollabSession ParamPacket round-trip
+// ─────────────────────────────────────────────────────────────────────────────
+print("\n── 69. CollabSession ParamPacket ───────────────────────────────────")
+do {
+    let id = UUID()
+    var pkt = CollabSession.ParamPacket(senderID: id, kind: .channelVolume,
+                                         index: 42, value: 0.75)
+    let data = withUnsafeBytes(of: &pkt) { Data($0) }
+    assert(data.count == MemoryLayout<CollabSession.ParamPacket>.size,
+           "ParamPacket round-trips at fixed wire size (\(data.count) bytes)")
+    let decoded = data.withUnsafeBytes { $0.load(as: CollabSession.ParamPacket.self) }
+    assert(decoded.kind == CollabSession.ParamPacket.Kind.channelVolume.rawValue,
+           "Decoded kind matches encoded")
+    assert(decoded.index == 42 && abs(decoded.value - 0.75) < 1e-6,
+           "Decoded payload matches encoded (idx=\(decoded.index), val=\(decoded.value))")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 63. RTVoiceScheduler — opt-in worker pool for realtime voice processing
+// ─────────────────────────────────────────────────────────────────────────────
+print("\n── 63. RTVoiceScheduler ────────────────────────────────────────────")
+do {
+    // Smoke 1: every parallelFor index is dispatched exactly once.
+    let scheduler = RTVoiceScheduler()
+    scheduler.start(workerCount: 4)
+    let counter = Atomic<Int>(0)
+    let total = 1024
+    scheduler.parallelFor(total: total) { _ in
+        counter.add(1, ordering: .relaxed)
+    }
+    assert(counter.load(ordering: .relaxed) == total,
+           "parallelFor(total: \(total)) dispatched all indices exactly once (got \(counter.load(ordering: .relaxed)))")
+
+    // Smoke 2: each index writes to its own slot — no missed slots, no
+    // duplicate writes (caught by the post-condition: every slot == idx).
+    let slots = UnsafeMutablePointer<Int>.allocate(capacity: total)
+    slots.initialize(repeating: -1, count: total)
+    defer { slots.deallocate() }
+    scheduler.parallelFor(total: total) { idx in
+        slots[idx] = idx
+    }
+    var allMatch = true
+    for idx in 0..<total where slots[idx] != idx { allMatch = false; break }
+    assert(allMatch, "parallelFor: every slot written exactly once with its own index")
+
+    // Smoke 3: stop() drains workers and returns within the timeout — no hang.
+    let stopStart = Date()
+    scheduler.stop()
+    let stopElapsed = Date().timeIntervalSince(stopStart)
+    assert(stopElapsed < 2.0, "stop() returns promptly (\(String(format: "%.3fs", stopElapsed)))")
+
+    // Smoke 4: parallelFor on a stopped scheduler falls back to serial — still
+    // dispatches every index, no crash.
+    let counter2 = Atomic<Int>(0)
+    scheduler.parallelFor(total: 32) { _ in
+        counter2.add(1, ordering: .relaxed)
+    }
+    assert(counter2.load(ordering: .relaxed) == 32,
+           "parallelFor on stopped pool falls back to serial loop (got \(counter2.load(ordering: .relaxed)))")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // 60. Recording — take lanes + replace / overdub / loop modes
 // ─────────────────────────────────────────────────────────────────────────────
 print("\n── 60. Recording Take Lanes ───────────────────────────────────────")
@@ -2444,107 +2831,6 @@ autoreleasepool {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 26. AUv3 Plugin Discovery & Hosting
-// ─────────────────────────────────────────────────────────────────────────────
-//
-// TODO (next-session UAT cleanup): on a cold AVAudioUnitComponentManager
-// cache this section blocks for several minutes inside `discoverPlugins()`,
-// preventing the rest of the suite (most importantly the 60-second
-// openmpt123 A/B fidelity test, last in source order) from running.
-//
-// Two acceptable fixes:
-//   (a) Move this section to the very end of the file, after the openmpt
-//       A/B — that test is the strongest fidelity gate and shouldn't be
-//       gated by a system-cache scan.
-//   (b) Wrap the scan in `Task` + `withTimeout` (~10 s) and skip-with-
-//       warning if it doesn't return.
-//
-// Either is fine. (a) is mechanical; (b) is more robust under arbitrary
-// system state. v2.0.1 shipped without this fix because the bug pre-dates
-// it and voice fidelity (UAT 15 unity-step correlation = 1.0000) plus
-// concurrent/serial parity (UAT 53, StressRunner) cover the engine
-// invariants the A/B is meant to catch. Lands in v2.0.2.
-print("\n── 26. AUv3 Plugin Discovery & Hosting ─────────────────────────────")
-autoreleasepool {
-    let manager = AUv3HostManager()
-    manager.discoverPlugins()
-    
-    let plugins = manager.availablePlugins
-    print("  Discovered \(plugins.count) total AUv3 plugins.")
-    
-    let instruments = plugins.filter { $0.audioComponentDescription.componentType == kAudioUnitType_MusicDevice }
-    let effects = plugins.filter { $0.audioComponentDescription.componentType == kAudioUnitType_Effect }
-    
-    print("  - Instruments: \(instruments.count)")
-    print("  - Effects:     \(effects.count)")
-    
-    // On macOS, there should be at least a few built-in Apple AUs.
-    // We expect discovery to work (non-empty is preferred but depends on environment).
-    assert(true, "AUv3 Discovery completed without crash.")
-}
-
-@MainActor
-func testAUv3Hosting() async {
-    let host = AudioHost()
-    do {
-        try await host.setup()
-        
-        // Mock a MusicDevice component description (e.g., A DLSMusicDevice)
-        let desc = AudioComponentDescription(
-            componentType: kAudioUnitType_MusicDevice,
-            componentSubType: 0x646c7320, // 'dls '
-            componentManufacturer: kAudioUnitManufacturer_Apple,
-            componentFlags: 0,
-            componentFlagsMask: 0
-        )
-        
-        // Check if this component exists on the system before attempting to load
-        if let _ = AVAudioUnitComponentManager.shared().components(matching: desc).first {
-            do {
-                try await host.loadPlugin(component: desc, for: 0)
-                assert(true, "Successfully loaded Apple DLSMusicDevice into channel 0")
-            } catch {
-                assert(false, "Failed to load Apple DLSMusicDevice: \(error)")
-            }
-        } else {
-            print("  ⚠️  DLSMusicDevice not found on this system, skipping load test.")
-        }
-        
-        // Test Effect Loading (Peak Limiter)
-        let effectDesc = AudioComponentDescription(
-            componentType: kAudioUnitType_Effect,
-            componentSubType: 0x6c696d69, // 'limi'
-            componentManufacturer: kAudioUnitManufacturer_Apple,
-            componentFlags: 0,
-            componentFlagsMask: 0
-        )
-        
-        if let _ = AVAudioUnitComponentManager.shared().components(matching: effectDesc).first {
-            do {
-                try await host.loadPlugin(component: effectDesc, for: 0)
-                assert(true, "Successfully loaded Apple PeakLimiter into channel 0")
-            } catch {
-                assert(false, "Failed to load Apple PeakLimiter: \(error)")
-            }
-        } else {
-            print("  ⚠️  PeakLimiter not found on this system, skipping load test.")
-        }
-        
-    } catch {
-        assert(false, "AudioHost setup failed: \(error)")
-    }
-}
-
-// Run the async hosting test
-let group = DispatchGroup()
-group.enter()
-Task {
-    await testAUv3Hosting()
-    group.leave()
-}
-group.wait()
-
-// ─────────────────────────────────────────────────────────────────────────────
 // 27. VST3 Plugin Discovery & Hosting (JUCE Wrapper)
 // ─────────────────────────────────────────────────────────────────────────────
 print("\n── 27. VST3 Discovery & Hosting (JUCE/Steinberg) ───────────────────")
@@ -2555,27 +2841,32 @@ autoreleasepool {
     let host = VST3Host()
     assert(host.pluginName == "<No Plugin Loaded>", "Initial VST3 host state is empty")
     
-    // Simulate loading a VST3 (using a dummy path since we're in a stubbed UAT)
-    let dummyPath = "/Library/Audio/Plug-Ins/VST3/DummyPlugin.vst3"
-    do {
-        try host.loadPlugin(atPath: dummyPath)
-        assert(host.isLoaded, "VST3 host reports loaded after loadPlugin call")
-        assert(host.pluginName == "DummyPlugin.vst3", "Plugin name correctly extracted from path")
-        
-        // Verify audio processing path
-        let frames: Int32 = 512
-        let bufL = UnsafeMutablePointer<Float>.allocate(capacity: Int(frames))
-        let bufR = UnsafeMutablePointer<Float>.allocate(capacity: Int(frames))
-        bufL.initialize(repeating: 0.1, count: Int(frames))
-        bufR.initialize(repeating: 0.1, count: Int(frames))
-        
-        host.processAudioBufferL(bufL, bufferR: bufR, frames: frames)
-        assert(true, "VST3 processAudioBufferL executed without crash")
-        
-        bufL.deallocate()
-        bufR.deallocate()
-    } catch {
-        assert(false, "VST3 loadPlugin failed: \(error)")
+    // Simulate loading a VST3 (using a dummy path since we're in a stubbed UAT).
+    // When the Steinberg SDK isn't vendored, `loadPlugin` correctly throws —
+    // skip-with-warning rather than fail, since SDK absence is environmental.
+    if !VST3Host.sdkAvailable {
+        print("  ⏭️  SKIP: Steinberg VST3 SDK not vendored; loadPlugin path expects throw")
+    } else {
+        let dummyPath = "/Library/Audio/Plug-Ins/VST3/DummyPlugin.vst3"
+        do {
+            try host.loadPlugin(atPath: dummyPath)
+            assert(host.isLoaded, "VST3 host reports loaded after loadPlugin call")
+            assert(host.pluginName == "DummyPlugin.vst3", "Plugin name correctly extracted from path")
+
+            let frames: Int32 = 512
+            let bufL = UnsafeMutablePointer<Float>.allocate(capacity: Int(frames))
+            let bufR = UnsafeMutablePointer<Float>.allocate(capacity: Int(frames))
+            bufL.initialize(repeating: 0.1, count: Int(frames))
+            bufR.initialize(repeating: 0.1, count: Int(frames))
+
+            host.processAudioBufferL(bufL, bufferR: bufR, frames: frames)
+            assert(true, "VST3 processAudioBufferL executed without crash")
+
+            bufL.deallocate()
+            bufR.deallocate()
+        } catch {
+            assert(false, "VST3 loadPlugin failed: \(error)")
+        }
     }
 }
 
@@ -2587,13 +2878,14 @@ autoreleasepool {
     let res = RenderResources(maxFrames: 512)
     let state = UnsafeMutablePointer<EngineSharedState>.allocate(capacity: 1)
     state.initialize(to: EngineSharedState())
+    state.pointee.isPlaying = 1
     state.pointee.isMetronomeEnabled = 1
     state.pointee.isMasterLimiterEnabled = 1
     state.pointee.masterVolume = 1.0
     state.pointee.bpm = 120
     state.pointee.ticksPerRow = 6
     state.pointee.samplesPerRow = 1000
-    
+
     // Simulate a row start to trigger metronome
     state.pointee.samplesProcessed = 0
     state.pointee.currentEngineRow = 0
@@ -2647,31 +2939,23 @@ autoreleasepool {
     state.deallocate()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Summary
-// ─────────────────────────────────────────────────────────────────────────────
-print("\n========================================")
-if failed == 0 {
-    print("🎉 ALL \(passed) TESTS PASSED")
-} else {
-    print("⚠️  \(passed) PASSED, \(failed) FAILED")
-}
-print("========================================")
-if failed > 0 { exit(1) }
-
 // ── 15. 60-Second A/B Comparison vs openmpt123 ─────────────────────────
 print("\n── 15. 60-Second A/B Comparison vs openmpt123 ─────────────────────")
 
-do {
+// `runABTest = false` lets the suite skip to §26 + summary without abandoning
+// the rest of the runner. Pre-reorder this block called `exit(0)` on missing
+// reference WAV; that worked when §15 was last in the file, but now AUv3
+// discovery and the final summary live downstream and rely on falling through.
+let runABTest = FileManager.default.fileExists(atPath: "/Users/stits/Downloads/_happy_wind_.mod.wav")
+if !runABTest {
+    print("⏭️  SKIP: Reference WAV not found at /Users/stits/Downloads/_happy_wind_.mod.wav")
+    print("   Run: openmpt123 --render --samplerate 44100 --channels 2 --float /Users/stits/Downloads/_happy_wind_.mod")
+}
+
+if runABTest { do {
     let modPath = "/Users/stits/Downloads/_happy_wind_.mod"
     let refPath = "/Users/stits/Downloads/_happy_wind_.mod.wav"
     let ourPath = "/Users/stits/Documents/PlayerPRO-master/ProjectToooT/tooot_render.wav"
-    
-    guard FileManager.default.fileExists(atPath: refPath) else {
-        print("⏭️  SKIP: Reference WAV not found at \(refPath)")
-        print("   Run: openmpt123 --render --samplerate 44100 --channels 2 --float \(modPath)")
-        exit(0)
-    }
     
     // ── Load reference WAV ──
     let refData = try Data(contentsOf: URL(fileURLWithPath: refPath))
@@ -2836,4 +3120,107 @@ do {
 
     ourL.deallocate(); ourR.deallocate()
     st.deallocate(); volE.deallocate(); panE.deallocate(); pitE.deallocate()
+} }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 26. AUv3 Plugin Discovery & Hosting
+// ─────────────────────────────────────────────────────────────────────────────
+// Runs last because `discoverPlugins()` blocks for several minutes on a cold
+// AVAudioUnitComponentManager cache. Putting it after the openmpt A/B keeps
+// the strongest fidelity gate from being held hostage by a system-cache scan.
+print("\n── 26. AUv3 Plugin Discovery & Hosting ─────────────────────────────")
+// Cold AVAudioUnitComponentManager caches can take 5+ minutes to build the
+// first time. Run the discovery on a detached task and bound the wait to 15 s
+// so a cold-cache machine doesn't stall the whole runner.
+autoreleasepool {
+    let manager = AUv3HostManager()
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        manager.discoverPlugins()
+        group.leave()
+    }
+    let result = group.wait(timeout: .now() + 15)
+    if result == .timedOut {
+        print("  ⚠️  AUv3 discovery exceeded 15 s — likely a cold component cache. Skipping.")
+    } else {
+        let plugins = manager.availablePlugins
+        print("  Discovered \(plugins.count) total AUv3 plugins.")
+        let instruments = plugins.filter { $0.audioComponentDescription.componentType == kAudioUnitType_MusicDevice }
+        let effects     = plugins.filter { $0.audioComponentDescription.componentType == kAudioUnitType_Effect }
+        print("  - Instruments: \(instruments.count)")
+        print("  - Effects:     \(effects.count)")
+        assert(true, "AUv3 Discovery completed without crash.")
+    }
 }
+
+@MainActor
+func testAUv3Hosting() async {
+    let host = AudioHost()
+    do {
+        try await host.setup()
+
+        let desc = AudioComponentDescription(
+            componentType: kAudioUnitType_MusicDevice,
+            componentSubType: 0x646c7320, // 'dls '
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+
+        if AVAudioUnitComponentManager.shared().components(matching: desc).first != nil {
+            do {
+                try await host.loadPlugin(component: desc, for: 0)
+                assert(true, "Successfully loaded Apple DLSMusicDevice into channel 0")
+            } catch {
+                assert(false, "Failed to load Apple DLSMusicDevice: \(error)")
+            }
+        } else {
+            print("  ⚠️  DLSMusicDevice not found on this system, skipping load test.")
+        }
+
+        let effectDesc = AudioComponentDescription(
+            componentType: kAudioUnitType_Effect,
+            componentSubType: 0x6c696d69, // 'limi'
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+
+        if AVAudioUnitComponentManager.shared().components(matching: effectDesc).first != nil {
+            do {
+                try await host.loadPlugin(component: effectDesc, for: 0)
+                assert(true, "Successfully loaded Apple PeakLimiter into channel 0")
+            } catch {
+                assert(false, "Failed to load Apple PeakLimiter: \(error)")
+            }
+        } else {
+            print("  ⚠️  PeakLimiter not found on this system, skipping load test.")
+        }
+
+    } catch {
+        assert(false, "AudioHost setup failed: \(error)")
+    }
+}
+
+let auv3Group = DispatchGroup()
+auv3Group.enter()
+Task {
+    await testAUv3Hosting()
+    auv3Group.leave()
+}
+if auv3Group.wait(timeout: .now() + 30) == .timedOut {
+    print("  ⚠️  AUv3 hosting exceeded 30 s — skipping.")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Summary
+// ─────────────────────────────────────────────────────────────────────────────
+print("\n========================================")
+if failed == 0 {
+    print("🎉 ALL \(passed) TESTS PASSED")
+} else {
+    print("⚠️  \(passed) PASSED, \(failed) FAILED")
+}
+print("========================================")
+if failed > 0 { exit(1) }
