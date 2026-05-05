@@ -5,6 +5,8 @@
  */
 
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 import ToooT_UI
 import ToooT_Core
 @preconcurrency import ScreenCaptureKit
@@ -63,8 +65,47 @@ struct ProjectToooTApp: App {
                     NotificationCenter.default.post(name: NSNotification.Name("NewTrackerDocument"), object: nil)
                 }.keyboardShortcut("n", modifiers: .command)
                 Button("Open Document...") {
-                    NotificationCenter.default.post(name: NSNotification.Name("LoadModFileURL"), object: nil)
+                    presentOpenDocumentPanel()
                 }.keyboardShortcut("o", modifiers: .command)
+                Divider()
+                Button("Export Master WAV…") {
+                    NotificationCenter.default.post(name: NSNotification.Name("ExportAudio"), object: nil)
+                }.keyboardShortcut("e", modifiers: .command)
+                Button("Export Stems…") {
+                    NotificationCenter.default.post(name: NSNotification.Name("ExportStems"), object: nil)
+                }.keyboardShortcut("e", modifiers: [.command, .shift])
+                Button("Export DAW-Project…") {
+                    NotificationCenter.default.post(name: NSNotification.Name("ExportDAWProject"), object: nil)
+                }
+            }
+            CommandMenu("Tools") {
+                Button("Stem Separator (Demucs)…") {
+                    NotificationCenter.default.post(name: NSNotification.Name("RunStemSeparator"), object: nil)
+                }
+                Button("Generate MIDI (Transformer)…") {
+                    NotificationCenter.default.post(name: NSNotification.Name("RunMIDIGenerator"), object: nil)
+                }
+                Button("Frequency-Masking Analyzer") {
+                    NotificationCenter.default.post(name: NSNotification.Name("RunMaskingAnalyzer"), object: nil)
+                }
+                Divider()
+                Button("Toggle Stereo Wide") {
+                    NotificationCenter.default.post(name: NSNotification.Name("ToggleStereoWide"), object: nil)
+                }
+                Button("Toggle Pro Reverb") {
+                    NotificationCenter.default.post(name: NSNotification.Name("ToggleReverb"), object: nil)
+                }
+            }
+            CommandGroup(replacing: .help) {
+                Button("ToooT Help") {
+                    NotificationCenter.default.post(name: NSNotification.Name("ShowHelp"), object: nil)
+                }.keyboardShortcut("?", modifiers: [.command])
+                Button("Keyboard Shortcuts") {
+                    NotificationCenter.default.post(name: NSNotification.Name("ShowHelp"), object: "keyboard")
+                }
+                Button("Troubleshooting") {
+                    NotificationCenter.default.post(name: NSNotification.Name("ShowHelp"), object: "troubleshooting")
+                }
             }
             CommandMenu("Filter Plugs") {
                 Button("Amplitude") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "amplitude") }
@@ -117,14 +158,6 @@ struct ProjectToooTApp: App {
                     NotificationCenter.default.post(name: NSNotification.Name("NeuralGenerate"), object: "lsystem")
                 }.keyboardShortcut("4", modifiers: [.command, .shift])
             }
-            CommandMenu("AUv3 Inserts") {
-                Button("Toggle Stereo Wide") {
-                    NotificationCenter.default.post(name: NSNotification.Name("ToggleStereoWide"), object: nil)
-                }
-                Button("Toggle Pro Reverb") {
-                    NotificationCenter.default.post(name: NSNotification.Name("ToggleReverb"), object: nil)
-                }
-            }
             CommandMenu("Transport") {
                 Button("Play/Stop") {
                     NotificationCenter.default.post(name: NSNotification.Name("TransportToggle"), object: nil)
@@ -143,6 +176,38 @@ struct ProjectToooTApp: App {
         .windowResizability(.contentSize)
     }
     
+    // MARK: - Open Document
+
+    /// File ▸ Open… handler. Shows an NSOpenPanel filtered to the formats
+    /// `loadSong(from:)` knows how to parse, then posts the chosen URL on
+    /// `LoadModFileURL` so the active workspace picks it up. The previous
+    /// implementation posted a `nil` URL on the same notification, which the
+    /// receiver silently dropped — so ⌘O appeared to do nothing.
+    @MainActor
+    private func presentOpenDocumentPanel() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.title = "Open Project"
+        panel.prompt = "Open"
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "mad")  ?? .data,
+            UTType(filenameExtension: "madk") ?? .data,
+            UTType(filenameExtension: "madg") ?? .data,
+            UTType(filenameExtension: "mod")  ?? .data,
+            UTType(filenameExtension: "xm")   ?? .data,
+            UTType(filenameExtension: "it")   ?? .data,
+            UTType(filenameExtension: "s3m")  ?? .data,
+        ]
+        if panel.runModal() == .OK, let url = panel.url {
+            NotificationCenter.default.post(
+                name: NSNotification.Name("LoadModFileURL"),
+                object: url
+            )
+        }
+    }
+
     // MARK: - Capture Controls
     
     @MainActor
