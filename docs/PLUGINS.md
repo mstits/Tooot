@@ -4,7 +4,7 @@ ToooT supports four plugin surfaces on macOS, ranked by completeness and licensi
 
 | Surface | Status | License | Module |
 |---|---|---|---|
-| AUv3 (effects + instruments) | ✅ Full — per-channel insert chains, 4 inserts + 1 instrument per channel, state save/load | Apple system API | `ToooT_Plugins` + `ToooT_UI/AudioHost.swift` |
+| AUv3 (effects + instruments) | ✅ Full — per-channel insert chains, 4 inserts + 1 instrument per channel, state + slot-manifest save/load, live MIDI to instruments | Apple system API | `ToooT_Plugins` + `ToooT_UI/AudioHost.swift` |
 | Bundled vDSP effects (StereoWide, Reverb) | ✅ Full — always available as global inserts | MIT | `ToooT_Plugins` |
 | CLAP (CLever Audio Plugin) | ✅ Discovery + load + realtime process wired end-to-end | BSD-3-Clause (MIT-compatible) | `ToooT_CLAP` + `ToooT_CLAP_C` |
 | VST3 via direct Steinberg SDK | ⚠ Stubbed (SDK not vendored) — discovery works, load fails with a clear error | Proprietary (free to registered VST devs) | `ToooT_VST3` |
@@ -44,6 +44,55 @@ This instantiates the plugin, allocates its render resources, and installs its `
 ### State persistence
 
 `AudioHost.getPluginStates()` walks all loaded plugins and serializes `fullStateForDocument` as an XML plist, base64-encoded. `MADWriter` embeds this in the `TOOO` chunk. On load, `AudioHost.setPluginStates(_:)` restores state after `loadPlugin` has instantiated the unit.
+
+#### Slot manifest (`"pluginManifest"` TOOO key)
+
+Parameter state alone is dead data on a cold start: nothing has instantiated the AUs when `setPluginStates` runs, so the state has nothing to attach to. Every save therefore also carries a **slot manifest** under the reserved `"pluginManifest"` key of the same `[String: String]` TOOO mapping (base64 of a JSON array — the parser hands every non-`transport` key back as opaque `Data`, so no format change was needed). Each entry re-creates one slot:
+
+```json
+{
+  "id": "<slot key as loaded, e.g. \"3_inst\" / \"3_2\" / \"bus0_1\">",
+  "channel": 3,
+  "kind": "auv3Effect" | "auv3Instrument" | "auv3Bus" | "vst3" | "clap",
+  "componentType": 1634758804,          // AudioComponentDescription (AUv3 kinds)
+  "componentSubType": 1397496166,
+  "componentManufacturer": 1296653380,
+  "vst3Path": "/Library/.../Foo.vst3",  // VST3 kind (reserved; not emitted yet)
+  "clapBundlePath": "/Library/.../Foo.clap",
+  "clapPluginID": "com.vendor.foo"
+}
+```
+
+On load, `setPluginStates` applies saved state by id to any slot already loaded this session (fast path), then re-instantiates every manifest slot the session does NOT yet hold — AUv3 via `loadPlugin` / `loadBusPlugin`, CLAP via `loadCLAPPlugin` — and applies the saved state to the freshly created unit. VST3 slots are currently not manifested (`VST3Host` records no loaded path and the SDK gate makes loads fail anyway). The master AUv3s (StereoWide, ProReverb) are never manifested — `setup()` recreates them.
+
+Because the manifest rides the state bag, the load path (`TrackerUI.loadSong`) strips `"pluginManifest"` out of `doc.pluginStates` before storing it in `playbackState.pluginStates` — otherwise the next save's state-bag merge (`Timeline.buildStateBag`: `state.pluginStates` wins over fresh host states) would resurrect the file's stale manifest.
+
+### Live MIDI for hosted instruments
+
+Hosted AUv3 instruments receive live MIDI through a dedicated mirror input port (see `AudioHost.installHostedInstrumentMIDIMirror`). The engine's `eventBuffer` is a single-consumer ring owned by the render thread, so the host taps the same hardware sources with a second CoreMIDI port (MIDI 1.0 protocol — delivery arrives as legacy-message UMPs) and stages raw note-on / note-off / CC bytes into a lock-free ring. Once per render block the CoreAudio wrapper drains that ring into a pre-allocated `AURenderEvent` pool, links it into a chain, and passes it as the `renderEvents` argument of every instrument's internal render block (all events carry the block's first sample time, i.e. "fire at the top of this block"; capacity 256, drop-on-full).
+
+Hosted instruments are routed as channel sources: their output is summed through the owning channel's fader volume (which includes mute), its linear pan (`gainL = vol·(1-pan)`, `gainR = vol·pan` — the engine voice convention), and its aux sends, instead of being summed at unity straight into the master.
+
+**Still engine-side (pending `ToooT_Core` contract):** sequencer-driven notes for hosted instruments require the per-channel pre-sum hook (`ChannelInsertSnapshot` + `AudioRenderNode.swapChannelInserts(_:)`) so the engine can hand the slot's events to the hosted instrument instead of its internal voice, per row, with sample offsets. Until that lands, hosted instruments play live MIDI only; pattern rows still drive the internal voices.
+
+### Bus return mastering parity
+
+The realtime wrapper sums aux-bus returns into the master through the same master stage the offline render applies: bus return gain is scaled by `masterVolume × 0.5` (the engine's channel-sum factor — bus returns used to bypass masterVolume entirely), and when the master limiter is disabled the wrapper applies the same tanh soft-clip to the bus returns that the offline path applies to the combined sum. The residual difference (offline clips the combined sum once, live clips the channel sum and the bus returns separately) is inherent to the wrapper running post-sum and disappears with the engine-side pre-sum hook above.
+
+### CLAP host surface (pending work in `ToooT_CLAP`)
+
+The current CLAP shim passes audio but answers almost nothing a real plugin asks: `get_extension` returns nil, input events are empty, output events are rejected, `transport` is nil, and `steady_time` is a constant 0 — so plugins like Surge XT degrade to silent passthrough. The completion order (all inside `CLAPPluginInstance` + `clap_min.h`):
+
+1. **thread-check first** — `clap_host_thread_check` (`is_main_thread` / `is_audio_thread`); every other extension's callbacks can arrive on any thread.
+2. **MIDI input event queue** — fixed-capacity SPSC staging (pre-allocated event slots, ~512) written by the host from MIDI input / tracker rows; `clap_input_events_t.size/get` read from it at `process()` time, sorted by `header.time`, `CLAP_EVENT_IS_LIVE` for hardware MIDI. Note events are converted from `TrackerEvent` the same way the engine does (frequency → note number, `value2·127` velocity).
+3. **Transport** — `clap_event_transport` built from `EngineSharedState`: `tempo` (+`TEMPO_VALID`), `IS_PLAYING` from `isPlaying`, beat position from the project playhead, `HAS_TIMELINE` only when an arrangement exists, 4/4 time signature until the shared state grows a signature field.
+4. **Steady time** — a monotonic `UInt64` counter owned by the CLAP instance's RT path (derived from the engine's `samplesProcessed`), replacing the constant 0.
+5. **Parameters** — `clap_plugin_params` / `clap_host_params`: one queued-change path for UI, automation lanes and the mod DAG (`queueParamChange(paramID:value:gesture:)` drained at the next `process()`, gesture begin/end pairing enforced at the queue level); `value <-> normalized` conversion against each param's `min/max`; output `PARAM_VALUE` events update the host's cached mirror and feed the modulation DAG's `.midiCC` source; host params registered into `AudioHost.pluginParamRegistry` as `plugin.<channel>.clap.<paramID>`.
+6. **audio-ports + latency** — reject >2-channel plugins; publish reported latency through `AudioRenderNode.setChannelLatency` once CLAP is routed per-channel.
+7. **state** — `clap_ostream/istream` over a `Data` buffer; save under key `"<channel>_clap"`, restore in `setPluginStates` before `start_processing`; `mark_dirty` feeds the autosave dirty flag.
+8. **GUI** — `clap_plugin_gui` with the `"cocoa"` API, embedded via `NSViewRepresentable`. Last.
+
+Until items 2–5 land, CLAP plugins get MIDI only when `ToooT_CLAP` exposes the queue the host can push into.
 
 ### Per-channel limits
 

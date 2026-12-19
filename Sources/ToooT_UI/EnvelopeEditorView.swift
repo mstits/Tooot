@@ -1,6 +1,6 @@
 /*
  *  PROJECT ToooT (ToooT_UI)
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
  */
 
 import SwiftUI

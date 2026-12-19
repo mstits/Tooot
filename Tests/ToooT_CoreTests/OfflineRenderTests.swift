@@ -15,7 +15,15 @@ import Accelerate
 final class OfflineRenderTests: XCTestCase {
 
     // ── Paths ────────────────────────────────────────────────────────────────
-    private let modURL   = URL(fileURLWithPath: "/Users/stits/Downloads/_happy_wind_.mod")
+    // The MOD is generated at runtime (see MODFixture) so the test never
+    // depends on a file under a specific user's home directory. The VLC
+    // reference render + Python comparison remain a MANUAL, opt-in step: CI
+    // has no VLC, so the in-CI assertions below check real audio properties
+    // (length, non-silence, plausible RMS/peak) instead of only file-exists.
+    private var modURL: URL {
+        URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("tooot_offline_render_fixture.mod")
+    }
     private let outWAV   = URL(fileURLWithPath: "/tmp/tooot_happy_wind.wav")
     private let vlcWAV   = URL(fileURLWithPath: "/tmp/ref_happy_wind.wav")
     private let pyScript = URL(fileURLWithPath: "/tmp/compare_audio.py")
@@ -23,9 +31,10 @@ final class OfflineRenderTests: XCTestCase {
     // ── Main test ────────────────────────────────────────────────────────────
 
     func testRenderMODToWAV() throws {
-        guard FileManager.default.fileExists(atPath: modURL.path) else {
-            throw XCTSkip("MOD file not found at \(modURL.path)")
-        }
+        // 0. Generate the fixture: 3 patterns × 64 rows of notes — long enough
+        //    that a 5-second request is fulfilled in full.
+        try MODFixture.write(to: modURL, patterns: 3, noteEveryRow: true)
+        defer { try? FileManager.default.removeItem(at: modURL) }
 
         // 1. Parse MOD
         let transpiler = FormatTranspiler(sourceURL: modURL)
@@ -87,18 +96,39 @@ final class OfflineRenderTests: XCTestCase {
         statePtr.pointee.ticksPerRow  = 6
         statePtr.pointee.masterVolume = 0.8
 
-        // 8. Allocate output buffers — 3 min @ 44100 max
-        let maxFrames = 44100 * 180
-        let bufL = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
-        let bufR = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
-        bufL.initialize(repeating: 0, count: maxFrames)
-        bufR.initialize(repeating: 0, count: maxFrames)
+        // 8. Allocate output buffers — 5 s @ 44100
+        let requestedFrames = 44100 * 5
+        let bufL = UnsafeMutablePointer<Float>.allocate(capacity: requestedFrames)
+        let bufR = UnsafeMutablePointer<Float>.allocate(capacity: requestedFrames)
+        bufL.initialize(repeating: 0, count: requestedFrames)
+        bufR.initialize(repeating: 0, count: requestedFrames)
         defer { bufL.deallocate(); bufR.deallocate() }
 
-        // 9. Render
-        let rendered = node.renderOffline(frames: maxFrames, snap: snap, state: statePtr,
+        // 9. Render — the 3-pattern fixture is ~24 s long, so the full request
+        //    must be fulfilled (length matches requested frames).
+        let rendered = node.renderOffline(frames: requestedFrames, snap: snap, state: statePtr,
                                           bufferL: bufL, bufferR: bufR)
-        XCTAssertGreaterThan(rendered, 0, "renderOffline produced no audio")
+        XCTAssertEqual(rendered, requestedFrames,
+                       "renderOffline must fill the whole request for a longer song (got \(rendered)/\(requestedFrames))")
+
+        // 9b. Real audio properties — the offline path applies masterVol × 0.5
+        //     then a tanh soft-clip, so output is bounded by ±1 and a healthy
+        //     render of a note-dense fixture is neither silence nor a DC wall.
+        var peak: Float = 0
+        var sumSq: Double = 0
+        var allFinite = true
+        for i in 0..<rendered {
+            let l = bufL[i], r = bufR[i]
+            if !(l.isFinite && r.isFinite) { allFinite = false; break }
+            peak = max(peak, max(abs(l), abs(r)))
+            sumSq += Double(l * l + r * r)
+        }
+        XCTAssertTrue(allFinite, "Rendered samples must be finite")
+        XCTAssertGreaterThan(peak, 0.01, "Render must be non-silent (peak \(peak))")
+        XCTAssertLessThanOrEqual(peak, 1.0, "tanh soft-clip bounds output at ±1 (peak \(peak))")
+        let rms = (sumSq / Double(2 * rendered)).squareRoot()
+        XCTAssertGreaterThan(rms, 0.001, "Render RMS implausibly quiet (\(rms))")
+        XCTAssertLessThan(rms, 1.0, "Render RMS implausibly hot (\(rms))")
 
         // 10. Write WAV (float32 stereo)
         writeWAV(path: outWAV.path, bufL: bufL, bufR: bufR, frames: rendered, sampleRate: 44100)

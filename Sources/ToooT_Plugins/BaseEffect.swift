@@ -1,6 +1,6 @@
 /*
  *  PROJECT ToooT (ToooT_Plugins)
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
  *  AUv3 Modernization of legacy FillPlugs.
  */
 
@@ -10,27 +10,25 @@ import ToooT_Core
 
 /// Base class for all modernized LegacyTracker effects.
 open class ToooTBaseEffect: AUAudioUnit {
-    
-    // Parameter Tree for DAW Automation
+
+    // AUAudioUnit.parameterTree is declared read-only; subclasses that expose
+    // automatable parameters (ReverbPlugin) need the setter to install their
+    // tree, so the override carries its own backing storage. There is
+    // deliberately NO shared placeholder parameter here: a "Wet/Dry Mix" at
+    // address 0 that no render block reads is a false surface to the host —
+    // it automates nothing and round-trips nothing real (D-86). Plugins with
+    // real controls declare them against their own addresses and wire the
+    // tree's implementorValueObserver/implementorValueProvider to the DSP state.
     private var _parameterTree: AUParameterTree?
     open override var parameterTree: AUParameterTree? {
         get { return _parameterTree }
         set { _parameterTree = newValue }
     }
-    
+
     public override init(componentDescription: AudioComponentDescription, options: AudioComponentInstantiationOptions = []) throws {
         try super.init(componentDescription: componentDescription, options: options)
-        
-        // Initialize high-resolution parameters natively
-        setupParameters()
     }
-    
-    private func setupParameters() {
-        let mix = AUParameterTree.createParameter(withIdentifier: "mix", name: "Wet/Dry Mix", address: 0, min: 0, max: 1, unit: .generic, unitName: nil, flags: [.flag_IsReadable, .flag_IsWritable], valueStrings: nil, dependentParameters: nil)
-        
-        self.parameterTree = AUParameterTree.createTree(withChildren: [mix])
-    }
-    
+
     open override var internalRenderBlock: AUInternalRenderBlock {
         return { actionFlags, timestamp, frameCount, outputBusNumber, outputData, renderEvent, pullInputBlock in
             // Default passthrough logic for base class

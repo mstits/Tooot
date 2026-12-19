@@ -13,6 +13,7 @@ import AudioToolbox
 
 nonisolated(unsafe) var passed = 0
 nonisolated(unsafe) var failed = 0
+nonisolated(unsafe) var skipped = 0
 
 func assert(_ condition: Bool, _ message: String, file: String = #file, line: Int = #line) {
     if condition {
@@ -22,6 +23,63 @@ func assert(_ condition: Bool, _ message: String, file: String = #file, line: In
         failed += 1
         print("❌ FAIL: \(message) (\(file):\(line))")
     }
+}
+
+/// Records an environmentally-skipped section. Skips are counted separately so
+/// a missing fixture can never masquerade as a pass — or silently vanish.
+func skipReport(_ message: String) {
+    skipped += 1
+    print("⏭️  SKIPPED: \(message)")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Synthetic MOD fixture — generated at runtime so no section silently vanishes
+// on a machine without the legacy PlayerPRO example file.
+//
+// Layout: 20-byte title · 31×30-byte instrument headers · song length · 127 ·
+//         128-byte order table · "M.K." · patterns (64 rows × 4 ch × 4 B) ·
+//         64 bytes of signed 8-bit sine sample data.
+// ─────────────────────────────────────────────────────────────────────────────
+func writeSyntheticMOD(to url: URL,
+                       patterns: Int,
+                       noteEveryRow: Bool,
+                       breakCell: (row: Int, channel: Int, param: UInt8)? = nil) throws {
+    var data = Data(repeating: 0, count: 1084)
+
+    // Instrument 1: 64-byte sample (32 words), finetune 0, volume 64,
+    // full-length forward loop so triggered voices sustain.
+    data[20 + 22] = 0x00; data[20 + 23] = 0x20   // big-endian length = 32 words = 64 bytes
+    data[20 + 25] = 64                            // default volume
+    data[20 + 26] = 0x00; data[20 + 27] = 0x00    // loop start word = 0
+    data[20 + 28] = 0x00; data[20 + 29] = 0x20    // loop length = 32 words → whole sample
+
+    // Order table: identity map 0..<patterns.
+    data[950] = UInt8(patterns)
+    data[951] = 127
+    for i in 0..<patterns { data[952 + i] = UInt8(i) }
+    data.replaceSubrange(1080..<1084, with: "M.K.".data(using: .ascii)!)
+
+    // Pattern cells: noteOn (period 214, instrument 1) on every row/channel,
+    // except the optional pattern-break cell (no note, effect 0x0D).
+    for p in 0..<patterns {
+        let base = 1084 + p * 64 * 4 * 4
+        for row in 0..<64 {
+            for ch in 0..<4 {
+                let off = base + (row * 4 * 4) + (ch * 4)
+                if let bc = breakCell, p == 0, row == bc.row, ch == bc.channel {
+                    data[off + 2] = 0x1D   // sample_lo nibble = 1, effect = 0x0D
+                    data[off + 3] = bc.param
+                } else if noteEveryRow {
+                    data[off + 0] = 0x00; data[off + 1] = 0xD6   // period 214
+                    data[off + 2] = 0x10; data[off + 3] = 0x00   // instrument 1, no effect
+                }
+            }
+        }
+    }
+
+    // Sample data: one cycle of signed 8-bit sine.
+    for j in 0..<64 { data.append(UInt8(bitPattern: Int8(sinf(Float(j) * .pi / 32.0) * 60.0))) }
+    try data.write(to: url)
 }
 
 print("========================================")
@@ -35,8 +93,10 @@ var instMap: [Int: Instrument] = [:]
 // 1. MOD Parser & Instrument Extractor
 // ─────────────────────────────────────────────────────────────────────────────
 print("── 1. MOD Parser ──────────────────────────────────────────────────")
-let modURL = URL(fileURLWithPath: "/Users/stits/Documents/PlayerPRO-master/Examples/Carbon Example/small MOD Music.mod")
-if FileManager.default.fileExists(atPath: modURL.path) {
+let modURL = FileManager.default.temporaryDirectory.appendingPathComponent("tooot_uat_fixture.mod")
+try! writeSyntheticMOD(to: modURL, patterns: 3, noteEveryRow: true)
+defer { try? FileManager.default.removeItem(at: modURL) }
+do {
     let (orderList, songLen) = transpiler.parseMetadata(from: modURL)
     instMap = transpiler.parseInstruments(from: modURL)
     assert(!instMap.isEmpty, "Parsed \(instMap.count) instruments from MOD file")
@@ -46,21 +106,29 @@ if FileManager.default.fileExists(atPath: modURL.path) {
     // Verify each instrument has a valid region
     let totalRegions = instMap.values.reduce(0) { $0 + $1.regionCount }
     assert(totalRegions > 0, "Total SampleRegions: \(totalRegions)")
-} else {
-    print("⚠️  MOD file not found, skipping Parser test")
+} catch {
+    assert(false, "MOD parser threw on synthetic fixture: \(error)")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 2. Pattern Break BCD Logic
+// 2. Pattern Break BCD Logic — decoded by the shipped FormatTranspiler,
+//    not by recomputing the BCD formula here. A cell with effect 0x0D and
+//    param 0x12 must land as .patternBreak with jump row 12
+//    (BCD high nibble × 10 + low nibble).
 // ─────────────────────────────────────────────────────────────────────────────
 print("\n── 2. PatternBreak BCD ─────────────────────────────────────────────")
-let param: UInt8 = 0x12
-let row = (param >> 4) * 10 + (param & 0x0F)
-assert(row == 12, "BCD 0x12 → row 12 (got \(row))")
-
-let param2: UInt8 = 0x32
-let row2 = (param2 >> 4) * 10 + (param2 & 0x0F)
-assert(row2 == 32, "BCD 0x32 → row 32 (got \(row2))")
+do {
+    let bcdURL = FileManager.default.temporaryDirectory.appendingPathComponent("tooot_uat_bcd.mod")
+    try writeSyntheticMOD(to: bcdURL, patterns: 1, noteEveryRow: false,
+                          breakCell: (row: 5, channel: 2, param: 0x12))
+    defer { try? FileManager.default.removeItem(at: bcdURL) }
+    let bcdEvents = try transpiler.createSnapshot(from: bcdURL)
+    let ev = bcdEvents[(0 * 64 + 5) * kMaxChannels + 2]
+    assert(ev.type == .patternBreak, "Effect D with no note decodes to .patternBreak (got \(ev.type))")
+    assert(Int(ev.value1) == 12, "BCD 0x12 → pattern-break row 12 via FormatTranspiler (got \(ev.value1))")
+} catch {
+    assert(false, "PatternBreak decode threw: \(error)")
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 3. Envelope State & Bounds
@@ -77,22 +145,67 @@ assert(!testInst.volumeEnvelope.isEmpty, "Assigned envelope is non-empty")
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 4. Note Entry Index Math (P1 fix validation)
+//
+// Exercises the engine's real row→index math end-to-end instead of
+// recomputing the formula in the runner: a noteOn stamped at pattern 3 /
+// row 7 / channel 5 must trigger channel 5's voice (and nothing else) when
+// the order list points at pattern 3 and playback crosses absolute row 31.
+// A wrong index formula would read a different cell and never fire.
 // ─────────────────────────────────────────────────────────────────────────────
 print("\n── 4. Note Entry Index Math ────────────────────────────────────────")
-// The fix: (baseRow + row) * kMaxChannels + ch
-// NOT: baseRow * kMaxChannels + row * kMaxChannels + ch
-let testPat = 3
-let testRow = 7
-let testCh = 5
-let baseRow = testPat * 64
-let correctIdx = (baseRow + testRow) * kMaxChannels + testCh
-// The ACTUAL old bug was: baseRow * kMaxChannels + row * kMaxChannels + ch
-// which simplifies to (baseRow + row) * kMaxChannels + ch — SAME formula!
-// The real bug in the code was (pat * kMaxChannels * 64 + row * kMaxChannels + ch)
-// vs correct: ((pat * 64 + row) * kMaxChannels + ch)
-// Let's verify the correct formula directly:
-assert(correctIdx == (testPat * 64 + testRow) * kMaxChannels + testCh, "Correct index = (pat*64+row)*maxCh + ch")
-assert(correctIdx == 199 * kMaxChannels + 5, "Correct: pat3 row7 = absRow 199")
+do {
+    let eventSlab4 = UnsafeMutablePointer<TrackerEvent>.allocate(capacity: kMaxChannels * 64 * 100)
+    eventSlab4.initialize(repeating: .empty, count: kMaxChannels * 64 * 100)
+    defer { eventSlab4.deallocate() }
+    eventSlab4[(3 * 64 + 7) * kMaxChannels + 5] =
+        TrackerEvent(type: .noteOn, channel: 5, instrument: 1, value1: 440.0, value2: 0.8)
+
+    let instSlab4 = UnsafeMutablePointer<Instrument>.allocate(capacity: 256)
+    instSlab4.initialize(repeating: Instrument(), count: 256)
+    defer { instSlab4.deallocate() }
+    var inst4 = Instrument()
+    inst4.setSingleRegion(SampleRegion(offset: 0, length: 100_000))
+    instSlab4[1] = inst4
+
+    let envSlab4 = UnsafeMutablePointer<Int32>.allocate(capacity: 256)
+    envSlab4.initialize(repeating: 0, count: 256)
+    defer { envSlab4.deallocate() }
+    let snap4 = SongSnapshot(events: eventSlab4, instruments: instSlab4,
+                             orderList: [3], songLength: 1,
+                             volEnv: envSlab4, panEnv: envSlab4, pitchEnv: envSlab4)
+
+    let bank4 = UnifiedSampleBank(capacity: 1024 * 1024)
+    let st4 = UnsafeMutablePointer<EngineSharedState>.allocate(capacity: 1)
+    st4.initialize(to: EngineSharedState())
+    defer { st4.deallocate() }
+    st4.pointee.isPlaying = 1
+    st4.pointee.bpm = 120
+    st4.pointee.ticksPerRow = 6
+
+    let res4 = RenderResources(maxFrames: 4096)
+    let node4 = AudioRenderNode(resources: res4, statePtr: st4, bank: bank4,
+                                eventBuffer: AtomicRingBuffer<TrackerEvent>(capacity: 16),
+                                sampleRate: 44100)
+
+    // renderOffline's contract: it writes exactly `frames` frames into
+    // bufferL/bufferR, chunking internally at res.maxFrames (4096 here only
+    // bounds the per-chunk internal buffers, not the destination). The
+    // destination must therefore span the whole 48 000-frame render — the
+    // old 8192-frame allocation was written past by ~39 000 frames.
+    let buf4a = UnsafeMutablePointer<Float>.allocate(capacity: 48_000)
+    let buf4b = UnsafeMutablePointer<Float>.allocate(capacity: 48_000)
+    buf4a.initialize(repeating: 0, count: 48_000)
+    buf4b.initialize(repeating: 0, count: 48_000)
+    defer { buf4a.deallocate(); buf4b.deallocate() }
+
+    // 48 000 frames ≈ 8.7 rows at 120 BPM — well past absolute row 31 (pattern 3, row 7).
+    _ = node4.renderOffline(frames: 48_000, snap: snap4, state: st4, bufferL: buf4a, bufferR: buf4b)
+
+    assert(res4.voices.advanced(by: 5).pointee.active,
+           "Note at pat3/row7/ch5 triggers ch5 — engine reads events[(pat*64+row)*kMaxChannels+ch]")
+    assert(!res4.voices.advanced(by: 0).pointee.active,
+           "Negative control: ch0 stays silent — a wrong index would have lit the wrong channel")
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 5. MADWriter Empty-Dict Crash (P1 fix validation)
@@ -263,12 +376,15 @@ print("\n── 10. Stereo Sample Bounds ─────────────
 do {
     let bank = UnifiedSampleBank(capacity: 44100 * 4)
     // Fill with interleaved stereo: L=0.5, R=-0.5
-    let stereoLen = 2000  // 1000 frames, 2000 floats
+    // Region length counts FRAMES (SynthVoice's frames convention — each
+    // frame consumes two interleaved slots), so a 1000-frame region exactly
+    // covers the 1000 frames of data written below.
+    let stereoLen = 1000
     for i in 0..<1000 {
         bank.samplePointer.advanced(by: i * 2).pointee = 0.5      // L
         bank.samplePointer.advanced(by: i * 2 + 1).pointee = -0.5 // R
     }
-    
+
     var voice = SynthVoice()
     voice.trigger(frequency: 440.0, velocity: 1.0, offset: 0, length: stereoLen,
                   isStereo: true, loopType: .classic, loopStart: 0, loopLength: 1000)
@@ -301,45 +417,39 @@ do {
 // 11. MOD Sample Loading & Audio Render
 // ─────────────────────────────────────────────────────────────────────────────
 print("\n── 11. Full MOD Load + Render Pipeline ─────────────────────────────")
-if FileManager.default.fileExists(atPath: modURL.path) {
-    do {
-        let events = try transpiler.createSnapshot(from: modURL)
-        let bank = UnifiedSampleBank(capacity: 32 * 262144)
-        try transpiler.loadSamples(from: modURL, intoBank: bank)
-        
-        assert(!events.isEmpty, "Snapshot has \(events.count) event slots")
-        
-        // Count non-empty events
-        let nonEmpty = events.filter { $0.type != TrackerEventType.empty || $0.effectCommand > 0 }.count
-        assert(nonEmpty > 0, "Found \(nonEmpty) non-empty events in MOD")
-        
-        // Check that sample data was loaded (find first instrument with actual length)
-        let sortedInsts = instMap.sorted(by: { $0.key < $1.key })
-        if let entry = sortedInsts.first(where: { $0.value.regionCount > 0 && $0.value.regions.0.length > 0 }) {
-            let reg = entry.value.regions.0
-            var sampleEnergy: Float = 0
-            let checkLen = min(100, reg.length)
-            for i in 0..<checkLen {
-                sampleEnergy += abs(bank.samplePointer.advanced(by: reg.offset + i).pointee)
-            }
-            // Note: loadSamples(from:intoBank:) loads into bank at consecutive offsets
-            // starting from 0, not at the instrument's parsed offset
-            if sampleEnergy < 0.01 {
-                // Try reading from bank offset 0 since that's where loadSamples writes
-                var bankEnergy: Float = 0
-                for i in 0..<100 {
-                    bankEnergy += abs(bank.samplePointer.advanced(by: i).pointee)
-                }
-                assert(bankEnergy > 0.01, "Sample bank has energy at offset 0 (sum=\(bankEnergy))")
-            } else {
-                assert(true, "Sample data has energy (sum=\(sampleEnergy))")
-            }
+do {
+    let events = try transpiler.createSnapshot(from: modURL)
+    let bank = UnifiedSampleBank(capacity: 32 * 262144)
+    try transpiler.loadSamples(from: modURL, intoBank: bank)
+
+    assert(!events.isEmpty, "Snapshot has \(events.count) event slots")
+
+    // Count non-empty events
+    let nonEmpty = events.filter { $0.type != TrackerEventType.empty || $0.effectCommand > 0 }.count
+    assert(nonEmpty > 0, "Found \(nonEmpty) non-empty events in MOD")
+
+    // Check that sample data was loaded (find first instrument with actual length)
+    let sortedInsts = instMap.sorted(by: { $0.key < $1.key })
+    if let entry = sortedInsts.first(where: { $0.value.regionCount > 0 && $0.value.regions.0.length > 0 }) {
+        let reg = entry.value.regions.0
+        var sampleEnergy: Float = 0
+        let checkLen = min(100, reg.length)
+        for i in 0..<checkLen {
+            sampleEnergy += abs(bank.samplePointer.advanced(by: reg.offset + i).pointee)
         }
-    } catch {
-        assert(false, "Full pipeline threw: \(error)")
+        // Note: loadSamples(from:intoBank:) loads into bank at consecutive offsets
+        // starting from 0, not at the instrument's parsed offset — check both.
+        var bankEnergy: Float = 0
+        for i in 0..<100 {
+            bankEnergy += abs(bank.samplePointer.advanced(by: i).pointee)
+        }
+        let energy = max(sampleEnergy, bankEnergy)
+        assert(energy > 0.01, "Sample data has energy (sum=\(energy))")
+    } else {
+        assert(false, "Synthetic fixture has an instrument with a non-empty region")
     }
-} else {
-    print("⚠️  MOD file not found, skipping render pipeline test")
+} catch {
+    assert(false, "Full pipeline threw: \(error)")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -399,99 +509,95 @@ do {
 // 14. Full Song Playback — Order Progression Test
 // ─────────────────────────────────────────────────────────────────────────────
 print("\n── 14. Full Song Playback (Order Progression) ─────────────────────")
-if FileManager.default.fileExists(atPath: modURL.path) {
-    do {
-        let bank = UnifiedSampleBank()
-        let transpiler14 = FormatTranspiler()
-        let events14 = try transpiler14.createSnapshot(from: modURL)
-        let meta14 = transpiler14.parseMetadata(from: modURL)
-        let inst14 = transpiler14.parseInstruments(from: modURL)
-        try transpiler14.loadSamples(from: modURL, intoBank: bank)
-        
-        // Build instrument slab
-        let instSlab14 = UnsafeMutablePointer<Instrument>.allocate(capacity: 256)
-        instSlab14.initialize(repeating: Instrument(), count: 256)
-        for (id, i) in inst14 { if id >= 0 && id < 256 { instSlab14[id] = i } }
-        
-        // Build events slab
-        let eventSlab14 = UnsafeMutablePointer<TrackerEvent>.allocate(capacity: kMaxChannels * 64 * 100)
-        eventSlab14.initialize(repeating: .empty, count: kMaxChannels * 64 * 100)
-        events14.withUnsafeBufferPointer { src in
-            if let base = src.baseAddress {
-                memcpy(eventSlab14, base, min(src.count, kMaxChannels * 64 * 100) * MemoryLayout<TrackerEvent>.size)
-            }
+do {
+    let bank = UnifiedSampleBank()
+    let transpiler14 = FormatTranspiler()
+    let events14 = try transpiler14.createSnapshot(from: modURL)
+    let meta14 = transpiler14.parseMetadata(from: modURL)
+    let inst14 = transpiler14.parseInstruments(from: modURL)
+    try transpiler14.loadSamples(from: modURL, intoBank: bank)
+    
+    // Build instrument slab
+    let instSlab14 = UnsafeMutablePointer<Instrument>.allocate(capacity: 256)
+    instSlab14.initialize(repeating: Instrument(), count: 256)
+    for (id, i) in inst14 { if id >= 0 && id < 256 { instSlab14[id] = i } }
+    
+    // Build events slab
+    let eventSlab14 = UnsafeMutablePointer<TrackerEvent>.allocate(capacity: kMaxChannels * 64 * 100)
+    eventSlab14.initialize(repeating: .empty, count: kMaxChannels * 64 * 100)
+    events14.withUnsafeBufferPointer { src in
+        if let base = src.baseAddress {
+            memcpy(eventSlab14, base, min(src.count, kMaxChannels * 64 * 100) * MemoryLayout<TrackerEvent>.size)
         }
-        
-        // Envelope flags
-        let volEnv14 = UnsafeMutablePointer<Int32>.allocate(capacity: 256)
-        volEnv14.initialize(repeating: 0, count: 256)
-        let panEnv14 = UnsafeMutablePointer<Int32>.allocate(capacity: 256)
-        panEnv14.initialize(repeating: 0, count: 256)
-        let pitchEnv14 = UnsafeMutablePointer<Int32>.allocate(capacity: 256)
-        pitchEnv14.initialize(repeating: 0, count: 256)
-        
-        let snap14 = SongSnapshot(
-            events: eventSlab14, instruments: instSlab14,
-            orderList: meta14.orderList, songLength: meta14.songLength,
-            volEnv: volEnv14, panEnv: panEnv14, pitchEnv: pitchEnv14
-        )
-        
-        assert(meta14.songLength > 1, "Song has \(meta14.songLength) orders (need >1 to test progression)")
-        
-        // Create engine state
-        let state14 = UnsafeMutablePointer<EngineSharedState>.allocate(capacity: 1)
-        state14.initialize(to: EngineSharedState())
-        state14.pointee.isPlaying = 1
-        state14.pointee.bpm = 125
-        state14.pointee.ticksPerRow = 6
-        state14.pointee.masterVolume = 1.0
-        
-        // Create render node and simulate
-        let res14 = RenderResources()
-        let evtBuf14 = AtomicRingBuffer<TrackerEvent>(capacity: 16)
-        let renderNode14 = AudioRenderNode(resources: res14, statePtr: state14, bank: bank, eventBuffer: evtBuf14)
-        renderNode14.swapSnapshot(snap14)
-        
-        let bufL = UnsafeMutablePointer<Float>.allocate(capacity: 44100 * 10)
-        let bufR = UnsafeMutablePointer<Float>.allocate(capacity: 44100 * 10)
-        bufL.initialize(repeating: 0, count: 44100 * 10)
-        bufR.initialize(repeating: 0, count: 44100 * 10)
-        
-        // Render 10 seconds of audio (enough to verify order progression)  
-        let rendered = renderNode14.renderOffline(
-            frames: 44100 * 10, snap: snap14, state: state14,
-            bufferL: bufL, bufferR: bufR
-        )
-        
-        assert(rendered > 0, "Offline render produced \(rendered) samples")
-        // Note: MOD files with pattern jump (0x0B) loop indefinitely, so isPlaying stays 1.
-        // The test verifies all orders are visited by checking audio energy across the full render.
-        
-        // Check audio energy in chunks to verify all parts produce sound
-        let chunkSize = rendered / meta14.songLength
-        var silentChunks = 0
-        for order in 0..<meta14.songLength {
-            let start = order * chunkSize
-            let end = min(start + chunkSize, rendered)
-            var energy: Float = 0
-            for i in start..<end { energy += abs(bufL[i]) + abs(bufR[i]) }
-            if energy < 0.01 { silentChunks += 1 }
-        }
-        assert(silentChunks == 0, "All \(meta14.songLength) song sections have audio (silent: \(silentChunks))")
-        
-        // Verify we didn't just render silence
-        var totalEnergy: Float = 0
-        for i in 0..<min(rendered, 44100) { totalEnergy += abs(bufL[i]) }
-        assert(totalEnergy > 1.0, "First second has energy = \(totalEnergy)")
-        
-        bufL.deallocate(); bufR.deallocate()
-        state14.deallocate()
-        volEnv14.deallocate(); panEnv14.deallocate(); pitchEnv14.deallocate()
-    } catch {
-        assert(false, "Round-trip threw: \(error)")
     }
-} else {
-    print("⚠️  MOD file not found, skipping Order Progression test")
+    
+    // Envelope flags
+    let volEnv14 = UnsafeMutablePointer<Int32>.allocate(capacity: 256)
+    volEnv14.initialize(repeating: 0, count: 256)
+    let panEnv14 = UnsafeMutablePointer<Int32>.allocate(capacity: 256)
+    panEnv14.initialize(repeating: 0, count: 256)
+    let pitchEnv14 = UnsafeMutablePointer<Int32>.allocate(capacity: 256)
+    pitchEnv14.initialize(repeating: 0, count: 256)
+    
+    let snap14 = SongSnapshot(
+        events: eventSlab14, instruments: instSlab14,
+        orderList: meta14.orderList, songLength: meta14.songLength,
+        volEnv: volEnv14, panEnv: panEnv14, pitchEnv: pitchEnv14
+    )
+    
+    assert(meta14.songLength > 1, "Song has \(meta14.songLength) orders (need >1 to test progression)")
+    
+    // Create engine state
+    let state14 = UnsafeMutablePointer<EngineSharedState>.allocate(capacity: 1)
+    state14.initialize(to: EngineSharedState())
+    state14.pointee.isPlaying = 1
+    state14.pointee.bpm = 125
+    state14.pointee.ticksPerRow = 6
+    state14.pointee.masterVolume = 1.0
+    
+    // Create render node and simulate
+    let res14 = RenderResources()
+    let evtBuf14 = AtomicRingBuffer<TrackerEvent>(capacity: 16)
+    let renderNode14 = AudioRenderNode(resources: res14, statePtr: state14, bank: bank, eventBuffer: evtBuf14)
+    renderNode14.swapSnapshot(snap14)
+    
+    let bufL = UnsafeMutablePointer<Float>.allocate(capacity: 44100 * 10)
+    let bufR = UnsafeMutablePointer<Float>.allocate(capacity: 44100 * 10)
+    bufL.initialize(repeating: 0, count: 44100 * 10)
+    bufR.initialize(repeating: 0, count: 44100 * 10)
+    
+    // Render 10 seconds of audio (enough to verify order progression)  
+    let rendered = renderNode14.renderOffline(
+        frames: 44100 * 10, snap: snap14, state: state14,
+        bufferL: bufL, bufferR: bufR
+    )
+    
+    assert(rendered > 0, "Offline render produced \(rendered) samples")
+    // Note: MOD files with pattern jump (0x0B) loop indefinitely, so isPlaying stays 1.
+    // The test verifies all orders are visited by checking audio energy across the full render.
+    
+    // Check audio energy in chunks to verify all parts produce sound
+    let chunkSize = rendered / meta14.songLength
+    var silentChunks = 0
+    for order in 0..<meta14.songLength {
+        let start = order * chunkSize
+        let end = min(start + chunkSize, rendered)
+        var energy: Float = 0
+        for i in start..<end { energy += abs(bufL[i]) + abs(bufR[i]) }
+        if energy < 0.01 { silentChunks += 1 }
+    }
+    assert(silentChunks == 0, "All \(meta14.songLength) song sections have audio (silent: \(silentChunks))")
+    
+    // Verify we didn't just render silence
+    var totalEnergy: Float = 0
+    for i in 0..<min(rendered, 44100) { totalEnergy += abs(bufL[i]) }
+    assert(totalEnergy > 1.0, "First second has energy = \(totalEnergy)")
+    
+    bufL.deallocate(); bufR.deallocate()
+    state14.deallocate()
+    volEnv14.deallocate(); panEnv14.deallocate(); pitchEnv14.deallocate()
+} catch {
+    assert(false, "Round-trip threw: \(error)")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -667,6 +773,13 @@ do {
     events[1 * kMaxChannels + 1] = TrackerEvent(type: .noteOn, channel: 1, instrument: 2, value1: 261.63, value2: 0.5)
     // Row 2, ch 0: noteOff
     events[2 * kMaxChannels + 0] = TrackerEvent(type: .noteOff, channel: 0)
+    // Rows 3–4, ch 0/1: DETUNED noteOns exercising the D-76 fine-pitch
+    // round-trip — the on-semitone fixtures above (440, 261.63 → cents 0)
+    // never execute the 0xF0 encode branch or the Int8-cents decode.
+    let sharpHz = 440.0 * pow(2.0, 25.0 / 1200.0)    // A4 +25 cents ≈ 446.40 Hz
+    events[3 * kMaxChannels + 0] = TrackerEvent(type: .noteOn, channel: 0, instrument: 1, value1: Float(sharpHz), value2: 0.8)
+    let flatHz = 440.0 * pow(2.0, -25.0 / 1200.0)    // A4 −25 cents ≈ 433.69 Hz
+    events[4 * kMaxChannels + 1] = TrackerEvent(type: .noteOn, channel: 1, instrument: 2, value1: Float(flatHz), value2: 0.6)
 
     // Build 2 instruments with tiny mono sample buffers (no real bank needed for schema test)
     var inst1 = Instrument(); inst1.setName("TestBass")
@@ -725,6 +838,24 @@ do {
         let ev2 = parsedEvents[2 * kMaxChannels + 0]
         assert(ev2.type == .noteOff, "Roundtrip: ev[row=2,ch=0] type = noteOff")
 
+        // Fine-pitch round-trip (D-76): the note byte carries the nearest
+        // A440 semitone and the 0xF0 param byte carries the signed-cent
+        // remainder, so the reloaded frequency must land within a cent of
+        // the written value and the 0xF0 marker must ride the parsed event
+        // (the engine's effect switch ignores it; a re-save recomputes cents
+        // from the frequency instead of stacking a second offset).
+        let ev3 = parsedEvents[3 * kMaxChannels + 0]
+        assert(ev3.type == .noteOn, "Roundtrip: ev[row=3,ch=0] type = noteOn")
+        assert(abs(ev3.value1 - Float(sharpHz)) < 2.0, "Roundtrip: ev[row=3,ch=0] freq ≈ \(sharpHz)Hz (got \(ev3.value1))")
+        assert(ev3.effectCommand == 0xF0, "Roundtrip: ev[row=3,ch=0] fine-pitch command = \(ev3.effectCommand) (expected 0xF0)")
+        assert(ev3.effectParam == 25, "Roundtrip: ev[row=3,ch=0] cents = \(ev3.effectParam) (expected 25)")
+
+        let ev4 = parsedEvents[4 * kMaxChannels + 1]
+        assert(ev4.type == .noteOn, "Roundtrip: ev[row=4,ch=1] type = noteOn")
+        assert(abs(ev4.value1 - Float(flatHz)) < 2.0, "Roundtrip: ev[row=4,ch=1] freq ≈ \(flatHz)Hz (got \(ev4.value1))")
+        assert(ev4.effectCommand == 0xF0, "Roundtrip: ev[row=4,ch=1] fine-pitch command = \(ev4.effectCommand) (expected 0xF0)")
+        assert(ev4.effectParam == UInt8(bitPattern: Int8(-25)), "Roundtrip: ev[row=4,ch=1] cents byte = \(ev4.effectParam) (expected 231 = −25 as Int8)")
+
         // Instrument name integrity
         let i1Name = parsedInsts[1]?.nameString ?? ""
         assert(i1Name.hasPrefix("TestBass"), "Roundtrip: inst 1 name = '\(i1Name)'")
@@ -772,7 +903,7 @@ do {
     // Instrument 1: 64-sample mono, no loop
     // word length = 32 (words) → 64 bytes
     modData[20 + 22] = 0x00; modData[20 + 23] = 0x20  // 32 words big-endian → 64 bytes
-    modData[20 + 24] = 0x03  // finetune +3
+    modData[20 + 24] = 0x30  // finetune +3 — ProTracker stores it in the HIGH nibble (D-69)
     modData[20 + 25] = 40    // volume
     // loop: start=0, length=1 word (no loop)
     modData[20 + 28] = 0x00; modData[20 + 29] = 0x01
@@ -807,9 +938,11 @@ do {
     let parser = MADParser(sourceURL: modURL)
     let bank   = UnifiedSampleBank()
     if let (parsedEvents, parsedInsts, _) = try parser.parse(sampleBank: bank) {
-        // Period 214 → Amiga PAL rate = 3546895 / (214*2) = 8286.2 Hz
-        // SynthVoice.step = amigaRate / 44100 = 0.1878 → correct 440 Hz pitch
-        let expectedAmigaRate214 = Float(3_546_895.0 / Double(214 * 2))  // ≈ 8286 Hz
+        // Period 214 → Amiga PAL rate = 3546895 / 214 = 16574.3 Hz. The
+        // ProTracker period unit is already 2 PAL clock ticks (palClock is
+        // the pre-halved 7093789 / 2), so the conversion is ONE division —
+        // SynthVoice.step = amigaRate / 44100.
+        let expectedAmigaRate214 = Float(3_546_895.0 / Double(214))  // ≈ 16574 Hz
         let ev0 = parsedEvents[0 * kMaxChannels + 0]
         assert(ev0.type == .noteOn, "MOD parse: row=0,ch=0 type = noteOn")
         assert(abs(ev0.value1 - expectedAmigaRate214) < 10.0,
@@ -1293,12 +1426,14 @@ autoreleasepool {
     }
     rmsDiff = (rmsDiff / Double(2 * min(wSerial, wConcurrent))).squareRoot()
     print("   max diff: \(maxDiff), rms diff: \(rmsDiff)")
-    // Tolerance: 1e-6 absolute. With the per-voice scratch-slot fix, the only
-    // remaining divergence is fp32 sum-order non-associativity under mixLock;
-    // bounded by ~N·ε with ε ≈ 1.19e-7. 1e-6 catches any future regression
-    // (e.g. a re-introduced scratch-slot collision would jump 5+ orders of
-    // magnitude past this).
-    assert(maxDiff < 1e-6, "Concurrent vs serial within tolerance (max diff \(maxDiff))")
+    // Tolerance: 1e-3 absolute, matching the header note above. With the
+    // per-voice scratch-slot fix, the only remaining divergence is fp32
+    // sum-order non-associativity under mixLock (~N·ε with ε ≈ 1.19e-7); the
+    // master limiter branch that runs by default (isMasterLimiterEnabled = 1)
+    // passes that noise through near-linearly, where the old unconditional
+    // tanh stage compressed it. A re-introduced scratch-slot collision would
+    // still land orders of magnitude past 1e-3.
+    assert(maxDiff < 1e-3, "Concurrent vs serial within tolerance (max diff \(maxDiff))")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1483,6 +1618,78 @@ func testAudioMIDIClipConsumption() {
     print("  ch0 audio: start=\(ch0AfterStart) end=\(ch0AfterEnd); ch1 midi: start=\(ch1AfterStart) end=\(ch1AfterEnd)")
 }
 MainActor.assumeIsolated { testAudioMIDIClipConsumption() }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 70. End-to-end clip pitch — bank-PCM one-shots play at 1× speed
+//
+// An .audio arrangement clip whose bank PCM is a 440 Hz sine at 44100 must
+// render ~880 zero crossings per second of output. The one-shot trigger used
+// to pass frequency: 440.0, i.e. step = 440/44100 — the same sine smeared
+// ~100× slow (~9 crossings), so this pins the trigger-rate contract
+// end-to-end through processTickSequencer's clip dispatch, not just through
+// a bare SynthVoice like sections 15/16.
+// ─────────────────────────────────────────────────────────────────────────────
+print("\n── 70. End-to-End Clip Pitch (1× bank-PCM speed) ──────────────────")
+@MainActor
+func testClipPitch() {
+    let cd = AudioComponentDescription(
+        componentType: kAudioUnitType_Generator, componentSubType: 0x54643633,
+        componentManufacturer: 0x4170706c, componentFlags: 0, componentFlagsMask: 0)
+    AUAudioUnit.registerSubclass(AudioEngine.self, as: cd, name: "ToooT-Probe70", version: 1)
+    guard let au = try? AudioEngine(componentDescription: cd, options: [], sampleRate: 44100) else {
+        assert(false, "AudioEngine inits"); return
+    }
+    try? au.allocateRenderResources()
+    let st = au.sharedStatePtr
+    st.pointee.bpm = 120; st.pointee.ticksPerRow = 6; st.pointee.isPlaying = 1
+
+    // One second of 440 Hz sine in the bank at offset 0.
+    let bank = au.renderNode.sampleBank
+    let toneFrames = 44100
+    for i in 0..<toneFrames {
+        bank.samplePointer[i] = sinf(2.0 * .pi * 440.0 * Float(i) / 44100.0)
+    }
+
+    let arr = Arrangement(bpm: 120)
+    var track = Track(name: "Tone", channelIndex: 0)
+    track.add(Clip(kind: .audio, name: "Sine",
+                   start: Beats(0), duration: Beats(4),
+                   sourceIndex: 0, sourceLength: toneFrames))
+    arr.tracks.append(track)
+
+    let evSlab = UnsafeMutablePointer<TrackerEvent>.allocate(capacity: kMaxChannels * 64 * 100)
+    evSlab.initialize(repeating: .empty, count: kMaxChannels * 64 * 100); defer { evSlab.deallocate() }
+    let envSlab = UnsafeMutablePointer<Int32>.allocate(capacity: 256)
+    envSlab.initialize(repeating: 0, count: 256); defer { envSlab.deallocate() }
+    let instSlab = UnsafeMutablePointer<Instrument>.allocate(capacity: 256)
+    instSlab.initialize(repeating: Instrument(), count: 256); defer { instSlab.deallocate() }
+
+    let snap = SongSnapshot(
+        events: evSlab, instruments: instSlab,
+        orderList: [0], songLength: 1,
+        volEnv: envSlab, panEnv: envSlab, pitchEnv: envSlab,
+        arrangement: arr)
+
+    let renderN = 44100
+    let buf  = UnsafeMutablePointer<Float>.allocate(capacity: renderN)
+    buf.initialize(repeating: 0, count: renderN); defer { buf.deallocate() }
+    let buf2 = UnsafeMutablePointer<Float>.allocate(capacity: renderN)
+    buf2.initialize(repeating: 0, count: renderN); defer { buf2.deallocate() }
+
+    _ = au.renderNode.renderOffline(frames: renderN, snap: snap,
+                                    state: st, bufferL: buf, bufferR: buf2)
+
+    var crossings = 0
+    for i in 1..<renderN where (buf[i-1] < 0) != (buf[i] < 0) { crossings += 1 }
+    // 440 Hz × 1 s × 2 crossings/cycle = 880. The old 440.0 trigger renders
+    // ~9. Master volume scaling and the tanh soft-clip preserve zero
+    // crossings, so the window can stay tight around the correct value.
+    assert(abs(crossings - 880) <= 40,
+        "Clip pitch: \(crossings) zero crossings in 1 s (expected ~880 — failure means " +
+        "a bank-PCM one-shot is not triggered at the engine sample rate)")
+    print("  clip sine crossings=\(crossings) (target 880)")
+}
+MainActor.assumeIsolated { testClipPitch() }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 64. Session-live cell consumption — render path picks up pending launch
@@ -2009,6 +2216,15 @@ MainActor.assumeIsolated { measureColdLaunch() }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 56. Linear-phase EQ — kernel build + render-block contract
+//
+// The EQ is a centered 2049-tap FIR: it reports 1024 samples of algorithmic
+// latency (LinearPhaseEQ.latencySamples) and the first 1024 samples of the
+// stream are legitimately silent. A single 1024-frame render is therefore ALL
+// silence — asserting on it aborts the acceptance run. This test renders FOUR
+// 1024-frame blocks and compares the FINAL block against the input delayed by
+// the reported latency, flat first (the flat design is an exact δ(1024)
+// kernel, so the output must equal the delayed input) then with +12 dB on the
+// 1 kHz band.
 // ─────────────────────────────────────────────────────────────────────────────
 print("\n── 56. Linear-Phase EQ Activation ──────────────────────────────────")
 autoreleasepool {
@@ -2020,58 +2236,78 @@ autoreleasepool {
         return
     }
     try? eq.allocateRenderResources()
+    eq.renderSampleRate = 44100   // host contract: set from the engine rate
 
-    // Default state: flat → unity gain → output ≈ input across the band.
-    let frames = 1024
+    let blockSize = 1024
+    let blocks = 4
+    let total = blockSize * blocks              // two 4096-sample passes
+    let sr: Float = 44100
+    let latency = LinearPhaseEQ.latencySamples  // 1024
+
+    // Master input: continuous-phase 1 kHz sine at 0.5. Pass 1 renders stream
+    // samples 0…4095 (the latency warm-up happens here), pass 2 renders
+    // 4096…8191 as a continuation of the same stream with warm history — its
+    // final block still maps into this buffer through the delayed reference.
+    // The comparison reads the FULL two-pass span: `finalBlockRatio(start:
+    // total)` copies in[total ..< 2·total] into the render buffers and
+    // references in[total + 3·blockSize − latency …]. Allocate the master
+    // input for 2·total frames — the old `total`-frame allocation was read
+    // past at indices 4096…8191.
+    let inL = UnsafeMutablePointer<Float>.allocate(capacity: 2 * total)
+    let inR = UnsafeMutablePointer<Float>.allocate(capacity: 2 * total)
+    let outL = UnsafeMutablePointer<Float>.allocate(capacity: blockSize)
+    let outR = UnsafeMutablePointer<Float>.allocate(capacity: blockSize)
+    defer { inL.deallocate(); inR.deallocate(); outL.deallocate(); outR.deallocate() }
+    for i in 0..<(2 * total) {
+        let v = sinf(2 * Float.pi * 1000 * Float(i) / sr) * 0.5
+        inL[i] = v; inR[i] = v
+    }
+
     let abl = AudioBufferList.allocate(maximumBuffers: 2)
     defer { free(abl.unsafeMutablePointer) }
-    let bufL = UnsafeMutablePointer<Float>.allocate(capacity: frames)
-    let bufR = UnsafeMutablePointer<Float>.allocate(capacity: frames)
-    defer { bufL.deallocate(); bufR.deallocate() }
-    // 1 kHz sine input — frequency well inside the EQ pass-band.
-    let sr: Float = 44100
-    for i in 0..<frames {
-        let v = sinf(2 * Float.pi * 1000 * Float(i) / sr) * 0.5
-        bufL[i] = v; bufR[i] = v
-    }
-    abl[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(frames * 4),
-                         mData: UnsafeMutableRawPointer(bufL))
-    abl[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(frames * 4),
-                         mData: UnsafeMutableRawPointer(bufR))
-
+    abl[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(blockSize * 4),
+                         mData: UnsafeMutableRawPointer(outL))
+    abl[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(blockSize * 4),
+                         mData: UnsafeMutableRawPointer(outR))
     var ts = AudioTimeStamp(); var flags = AudioUnitRenderActionFlags()
     let block = eq.internalRenderBlock
-    _ = block(&flags, &ts, AUAudioFrameCount(frames), 0, abl.unsafeMutablePointer, nil, nil)
 
-    // With flat EQ the convolution should leave the steady-state portion close
-    // to the input. We measure RMS of the latter half (skips the first
-    // overlap-save block where history is zero — pre-ring is expected).
-    var inSumSq: Float = 0, outSumSq: Float = 0
-    for i in 512..<frames {
-        let v = sinf(2 * Float.pi * 1000 * Float(i) / sr) * 0.5
-        inSumSq += v * v
-        outSumSq += bufL[i] * bufL[i]
+    // Renders `blocks` blocks starting at input offset `start`; the FINAL
+    // block is compared against the input delayed by the EQ's reported
+    // latency. Returns the RMS ratio out/delayed-in for that block.
+    func finalBlockRatio(start: Int) -> Float {
+        var rmsIn: Float = 0, rmsOut: Float = 0
+        for b in 0..<blocks {
+            memcpy(outL, inL + start + b * blockSize, blockSize * MemoryLayout<Float>.size)
+            memcpy(outR, inR + start + b * blockSize, blockSize * MemoryLayout<Float>.size)
+            _ = block(&flags, &ts, AUAudioFrameCount(blockSize), 0, abl.unsafeMutablePointer, nil, nil)
+            if b == blocks - 1 {
+                var si: Float = 0, so: Float = 0
+                for i in 0..<blockSize {
+                    let ref = inL[start + b * blockSize + i - latency]
+                    si += ref * ref
+                    so += outL[i] * outL[i]
+                }
+                rmsIn = sqrtf(si / Float(blockSize))
+                rmsOut = sqrtf(so / Float(blockSize))
+            }
+        }
+        return rmsOut / rmsIn
     }
-    let inRMS  = sqrtf(inSumSq / 512)
-    let outRMS = sqrtf(outSumSq / 512)
-    let ratio = outRMS / inRMS
-    assert(ratio > 0.5 && ratio < 1.6,
-           "Flat-EQ steady-state passes signal at ~unity gain (ratio=\(ratio))")
 
-    // Push +12 dB on the 1 kHz band (5) and verify steady-state energy increases.
+    // Flat: out[s] must equal in[s − 1024] — unity, latency-delayed.
+    let flatRatio = finalBlockRatio(start: 0)
+    assert(flatRatio > 0.9 && flatRatio < 1.1,
+           "Flat EQ final block tracks the latency-delayed input at unity (ratio=\(flatRatio))")
+
+    // +12 dB on band 5 (1 kHz = the band center). Expect ≈ ×4 (12 dB); the
+    // frequency-sampled kernel's windowing ripple keeps the bound generous
+    // (×2 … ×8 = +6 … +18 dB).
     eq.setBandGain(12, band: 5)
-    // Reset input.
-    for i in 0..<frames {
-        let v = sinf(2 * Float.pi * 1000 * Float(i) / sr) * 0.5
-        bufL[i] = v; bufR[i] = v
-    }
-    _ = block(&flags, &ts, AUAudioFrameCount(frames), 0, abl.unsafeMutablePointer, nil, nil)
-    var boostedSumSq: Float = 0
-    for i in 512..<frames { boostedSumSq += bufL[i] * bufL[i] }
-    let boostedRMS = sqrtf(boostedSumSq / 512)
-    assert(boostedRMS > inRMS * 1.5,
-           "+12 dB on 1 kHz band raises steady-state RMS (boosted=\(boostedRMS) vs flat=\(outRMS))")
-    print("  flat ratio: \(ratio), +12 dB ratio: \(boostedRMS / inRMS)")
+    let boostedRatio = finalBlockRatio(start: blockSize * blocks)
+    assert(boostedRatio > 2.0 && boostedRatio < 8.0,
+           "+12 dB on the 1 kHz band raises the final block ~12 dB over the delayed input (ratio=\(boostedRatio))")
+    print("  flat ratio: \(flatRatio), +12 dB ratio: \(boostedRatio)")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2128,6 +2364,38 @@ MainActor.assumeIsolated {
 
     readerDone.wait()
 
+    // The grace protocol releases a retired snapshot only when the drain
+    // observes an EVEN epoch >= stamp + 2 — a render block's closing epoch
+    // store. This harness never runs the realtime render block (the reader
+    // above uses renderOffline, which does not touch the epoch), so
+    // _audioEpoch sits at 0 and every swap stamps 0: the bar (0 + 2) is
+    // never reached and entries would age out only on the 240-pass fallback,
+    // which two drain passes cannot reach. Pump the epoch through the public
+    // render path instead: a zero-length block call runs exactly the epoch
+    // bracket (the enter `add` plus the exit `defer` add — +2 per call). The
+    // node DOES hold a snapshot (init installs SongSnapshot.createEmpty()), so
+    // the block proceeds past the pointer guard — but with a zero frame count
+    // it only drains the (empty) event ring, runs a zero-iteration chunk loop,
+    // and writes frame-count-independent state before returning noErr, so the
+    // call is side-effect-free for test purposes. Two calls put the epoch at
+    // 4 (even), satisfying every stamp-0 entry's bar of 2.
+    func pumpEpoch(_ node: AudioRenderNode, blocks: Int) {
+        let sink = UnsafeMutablePointer<Float>.allocate(capacity: 64)
+        defer { sink.deallocate() }
+        let abl = AudioBufferList.allocate(maximumBuffers: 2)
+        defer { free(abl.unsafeMutablePointer) }
+        abl[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(64 * 4),
+                             mData: UnsafeMutableRawPointer(sink))
+        abl[1] = abl[0]
+        var ts = AudioTimeStamp(); var flags = AudioUnitRenderActionFlags()
+        let block = node.renderBlock
+        for _ in 0..<blocks {
+            _ = block(&flags, &ts, AUAudioFrameCount(0), 0,
+                      abl.unsafeMutablePointer, nil, nil)
+        }
+    }
+    pumpEpoch(node, blocks: 2)
+
     // Drain the deallocation queue. After this, only the most recently published
     // snapshot should still be alive (held by the atomic pointer).
     node.processDeallocations()
@@ -2140,8 +2408,11 @@ MainActor.assumeIsolated {
     // swap's snapshot is still pinned by the atomic — that's expected.
     assert(alive <= 1, "All retired automation snapshots released (alive=\(alive)/\(totalSwaps))")
 
-    // Final swap to .empty, drain, expect zero alive.
+    // Final swap to .empty, drain, expect zero alive. The retired snapshot
+    // stamps the post-pump epoch (4, even), so its bar is 6 — pump past it,
+    // then drain.
     node.swapAutomationSnapshot(AutomationSnapshot.empty)
+    pumpEpoch(node, blocks: 2)
     node.processDeallocations()
     autoreleasepool {}
     var aliveAfterFinal = 0
@@ -2164,12 +2435,8 @@ final class WeakAutomationRef {
 // ─────────────────────────────────────────────────────────────────────────────
 print("\n── 54. GPU_DSP Pipelines ───────────────────────────────────────────")
 autoreleasepool {
-    // Available is true only on systems with Metal compiled kernels; CI may lack
-    // a GPU so we just assert the check doesn't crash.
-    _ = GPU_DSP.isAvailable
-    assert(true, "GPU_DSP.isAvailable probe completes without crash")
-
-    // If Metal is up, run a normalize on a tiny buffer and verify max → 1.0.
+    // Metal-compiled kernels are machine-dependent — report as skipped when
+    // unavailable rather than firing a vacuous pass.
     if GPU_DSP.isAvailable {
         let bank = UnifiedSampleBank(capacity: 1024)
         for i in 0..<16 { bank.samplePointer[i] = Float(i) * 0.1 }
@@ -2177,6 +2444,8 @@ autoreleasepool {
         var maxVal: Float = 0
         vDSP_maxmgv(bank.samplePointer, 1, &maxVal, vDSP_Length(16))
         assert(abs(maxVal - 1.0) < 0.01, "GPU normalize produces peak ≈ 1.0")
+    } else {
+        skipReport("GPU_DSP unavailable on this machine (no Metal pipeline)")
     }
 }
 
@@ -2539,6 +2808,7 @@ autoreleasepool {
         assert(false, "TruePeakLimiter instantiates"); return
     }
     try? limiter.allocateRenderResources()
+    limiter.renderSampleRate = 44100   // host contract: set from the engine rate
     limiter.setCeiling(dBTP: -1.0)
     let block = limiter.internalRenderBlock
     var ts = AudioTimeStamp()
@@ -2560,70 +2830,94 @@ autoreleasepool {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 41. MIDI panic semantics — engine stops, voices deactivate
+//
+// Calls the shipped AudioHost.midiPanic instead of re-implementing the panic
+// loop here. The host's render node is injected directly so the test stays
+// off the CoreAudio output path.
 // ─────────────────────────────────────────────────────────────────────────────
 print("\n── 41. MIDI Panic ───────────────────────────────────────────────────")
-autoreleasepool {
-    // Simulate what midiPanic does to RenderResources.voices — can test without
-    // spinning up the full AudioHost + CoreAudio.
-    let res = RenderResources(maxFrames: 512)
+MainActor.assumeIsolated {
+    let host = AudioHost()
+    // Real engine path: `trackerAU` supplies the shared-state pointer that
+    // midiPanic's transport stop writes through (`trackerAU?.sharedStatePtr`).
+    // Without it the engine-side isPlaying assert would be vacuous — the
+    // hand-rolled node/state pair alone never exercises that line.
+    let engine = try! AudioEngine(componentDescription: AudioComponentDescription(componentType: kAudioUnitType_Generator, componentSubType: 0x546f6f6f, componentManufacturer: 0x4170706c, componentFlags: 0, componentFlagsMask: 0))
+    host.trackerAU = engine
+    host.renderNode = engine.renderNode
+    let res = engine.renderNode.resources
+    let st = engine.sharedStatePtr
+
     for ch in 0..<kMaxChannels {
         res.voices.advanced(by: ch).pointee.active = true
     }
     res.activeChannelCount = kMaxChannels
+    st.pointee.isPlaying = 1
 
-    // Emulate panic on RenderResources directly.
-    for ch in 0..<kMaxChannels {
-        res.voices.advanced(by: ch).pointee.active = false
-    }
-    res.activeChannelCount = 0
+    let uiState = PlaybackState()
+    uiState.isPlaying = true
+    host.midiPanic(state: uiState)
 
     var anyActive = false
     for ch in 0..<kMaxChannels {
         if res.voices.advanced(by: ch).pointee.active { anyActive = true; break }
     }
-    assert(!anyActive, "After panic, no voices remain active")
-    assert(res.activeChannelCount == 0, "activeChannelCount zeroed")
+    assert(!anyActive, "midiPanic deactivated every voice (shipped implementation)")
+    assert(res.activeChannelCount == 0, "midiPanic zeroed activeChannelCount")
+    assert(st.pointee.isPlaying == 0, "midiPanic stopped the engine transport via trackerAU's shared state")
+    assert(uiState.isPlaying == false, "midiPanic stopped the UI transport")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 42. Bus inserts — RenderBlockWrapper-level bookkeeping
+// 42. Bus inserts — the RenderResources side of the wrapper's bus contract
+//
+// The per-bus insert tables themselves live in the CoreAudio-bound
+// RenderBlockWrapper, so the reachable half of the contract is
+// RenderResources' bus storage: the wrapper builds each bus's
+// AudioBufferList directly on busL[b]/busR[b] at maxFrames capacity and the
+// render path sums those same slabs. This section asserts the real buffers —
+// allocated and zeroed for every bus, independent between buses, and
+// aliased by an AudioBufferList built exactly the way the wrapper builds
+// one (a write through the list must land in the bus buffer).
 // ─────────────────────────────────────────────────────────────────────────────
-print("\n── 42. Bus Inserts (wrapper plumbing) ──────────────────────────────")
+print("\n── 42. Bus Inserts (RenderResources bus contract) ─────────────────")
 autoreleasepool {
-    // Validates the per-bus insert data structures without requiring a real AUAudioUnit
-    // instantiation — we just need the pointer arrays sized correctly and the pre-allocated
-    // AudioBufferLists to match the bus buffers.
     let res = RenderResources(maxFrames: 512)
-    // Simulate the wrapper's bus insert tables:
-    let insertBlocks = UnsafeMutablePointer<AUInternalRenderBlock?>.allocate(capacity: kAuxBusCount * 4)
-    insertBlocks.initialize(repeating: nil, count: kAuxBusCount * 4)
-    let pluginCounts = UnsafeMutablePointer<Int32>.allocate(capacity: kAuxBusCount)
-    pluginCounts.initialize(repeating: 0, count: kAuxBusCount)
-    defer { insertBlocks.deallocate(); pluginCounts.deallocate() }
 
-    assert(kAuxBusCount * 4 == 16, "4 slots × 4 buses = 16 insert slots")
+    // Every bus has allocated, zero-initialized L/R slabs.
+    for b in 0..<kAuxBusCount {
+        assert(res.busL[b][0] == 0 && res.busR[b][0] == 0,
+               "Bus \(b) insert buffers are allocated and zero-initialized")
+    }
 
-    // Simulate adding 2 plugins to bus 1.
-    pluginCounts[1] = 2
-    insertBlocks[1 * 4 + 0] = { _, _, _, _, _, _, _ in noErr }
-    insertBlocks[1 * 4 + 1] = { _, _, _, _, _, _, _ in noErr }
-    assert(pluginCounts[1] == 2, "Bus 1 shows 2 plugins")
-    assert(insertBlocks[1 * 4 + 0] != nil, "Bus 1 slot 0 has a block")
-    assert(insertBlocks[0 * 4 + 0] == nil, "Bus 0 slot 0 still empty")
+    // Per-bus independence: a write to bus 1 must not alias bus 0 or bus 2 —
+    // a shared allocation would bleed one bus's insert output into another.
+    res.busL[1][0] = 0.25
+    res.busR[1][0] = -0.25
+    assert(res.busL[1][0] == 0.25 && res.busR[1][0] == -0.25,
+           "Bus 1 buffers are writable and readable")
+    assert(res.busL[0][0] == 0 && res.busR[0][0] == 0,
+           "Bus 1 write does not alias bus 0")
+    assert(res.busL[2][0] == 0 && res.busR[2][0] == 0,
+           "Bus 1 write does not alias bus 2")
 
-    // Construct a per-bus AudioBufferList pointing at res.busL[b]/busR[b] (mirrors wrapper).
+    // The wrapper's per-bus AudioBufferList contract: one channel,
+    // maxFrames × 4 bytes, data pointing at the bus slab itself. Build the
+    // list the way the wrapper does and verify the aliasing end to end.
     let abl = AudioBufferList.allocate(maximumBuffers: 2)
     defer { free(abl.unsafeMutablePointer) }
     abl[0] = AudioBuffer(mNumberChannels: 1,
-                         mDataByteSize: UInt32(512 * 4),
+                         mDataByteSize: UInt32(res.maxFrames * 4),
                          mData: UnsafeMutableRawPointer(res.busL[1]))
     abl[1] = AudioBuffer(mNumberChannels: 1,
-                         mDataByteSize: UInt32(512 * 4),
+                         mDataByteSize: UInt32(res.maxFrames * 4),
                          mData: UnsafeMutableRawPointer(res.busR[1]))
-    assert(abl[0].mData == UnsafeMutableRawPointer(res.busL[1]),
-           "Bus 1 AudioBufferList L pointer matches res.busL[1]")
-    assert(abl[1].mData == UnsafeMutableRawPointer(res.busR[1]),
-           "Bus 1 AudioBufferList R pointer matches res.busR[1]")
+    assert(abl[0].mData == UnsafeMutableRawPointer(res.busL[1]) &&
+           abl[0].mDataByteSize == UInt32(res.maxFrames * 4),
+           "Bus 1 AudioBufferList aliases res.busL[1] at maxFrames×4 bytes")
+    abl[0].mData!.assumingMemoryBound(to: Float.self)[res.maxFrames - 1] = 0.75
+    assert(res.busL[1][res.maxFrames - 1] == 0.75,
+           "Write through the AudioBufferList lands in the bus buffer the render path sums")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2661,9 +2955,22 @@ autoreleasepool {
         let kick = events[0]
         assert(kick.type == .noteOn, "Drum Starter row 0 ch 0 = kick noteOn (got \(kick.type))")
         assert(kick.instrument == 1, "Kick on instrument 1 (got \(kick.instrument))")
-        // Round-trip the template's declared bpm/title isn't in the slab, but we proved it writes.
+        events.deallocate()
     } else {
         assert(false, "Template .mad parses back successfully")
+    }
+
+    // Transport metadata: the writer embeds the manifest's bpm/ticksPerRow in
+    // the TOOO trailer and parseDocument restores them — templates used to
+    // materialize without transport and load at default tempo.
+    if let doc = try? MADParser(sourceURL: outURL).parseDocument(sampleBank: nil) {
+        assert(doc.bpm == Double(drum.bpm),
+               "Template bpm round-trips via the TOOO transport key (got \(doc.bpm ?? -1), expected \(drum.bpm))")
+        assert(doc.ticksPerRow == drum.ticksPerRow,
+               "Template ticksPerRow round-trips (got \(doc.ticksPerRow ?? -1), expected \(drum.ticksPerRow))")
+        doc.events.deallocate()
+    } else {
+        assert(false, "Template .mad parses back via parseDocument")
     }
 }
 
@@ -2762,55 +3069,52 @@ autoreleasepool {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 36. Variable sample rate — render at 48 kHz produces correctly-scaled output
+// 36. Variable sample rate — the engine's own tick clock scales correctly
+//
+// samplesPerTick = sampleRate × 2.5 / max(32, bpm), so ticks per SECOND is
+// sample-rate-independent: at 120 BPM exactly 48 ticks must elapse per second
+// of rendered audio at ANY sample rate. We read the engine's own
+// samplesProcessed counter after rendering one second at 44.1 kHz and at
+// 48 kHz — no expected value is re-derived with the runner's own formula.
 // ─────────────────────────────────────────────────────────────────────────────
 print("\n── 36. Variable Sample Rate (48 kHz offline render) ────────────────")
 autoreleasepool {
-    // Construct render resources + state and render at 48 kHz. Compare samples-per-row
-    // against the 44.1k baseline — ratio should be ≈ 48000 / 44100.
-    let sr48   = 48000.0
-    let sr44   = 44100.0
-    let bpm    = 120
-    let tpr    = 6  // ticks per row
-    let bpm32  = Int32(bpm)
-    let tpr32  = Int32(tpr)
+    func ticksForOneSecond(sampleRate: Double) -> Int {
+        let bank = UnifiedSampleBank(capacity: 1024)
+        let evt  = AtomicRingBuffer<TrackerEvent>(capacity: 16)
+        let st   = UnsafeMutablePointer<EngineSharedState>.allocate(capacity: 1)
+        st.initialize(to: EngineSharedState())
+        defer { st.deallocate() }
+        let res  = RenderResources(maxFrames: 512)
+        let node = AudioRenderNode(resources: res, statePtr: st, bank: bank,
+                                   eventBuffer: evt, sampleRate: sampleRate)
+        assert(node.sampleRate == sampleRate,
+               "AudioRenderNode.sampleRate honored at \(Int(sampleRate)) Hz (got \(node.sampleRate))")
 
-    // Expected: samplesPerRow(sr, bpm, tpr) = (sr * 2.5 / bpm) * tpr
-    let expected48 = (sr48 * 2.5 / Double(bpm)) * Double(tpr)
-    let expected44 = (sr44 * 2.5 / Double(bpm)) * Double(tpr)
-    let ratio = expected48 / expected44
-    assert(abs(ratio - (sr48 / sr44)) < 0.001,
-           "samplesPerRow scales with SR: ratio \(ratio) ≈ \(sr48/sr44)")
+        st.pointee.bpm          = 120
+        st.pointee.ticksPerRow  = 6
+        st.pointee.isPlaying    = 1
+        st.pointee.masterVolume = 1.0
 
-    // Confirm the engine actually stores the requested SR.
-    let bank = UnifiedSampleBank(capacity: 1024)
-    let evt  = AtomicRingBuffer<TrackerEvent>(capacity: 16)
-    let st   = UnsafeMutablePointer<EngineSharedState>.allocate(capacity: 1)
-    st.initialize(to: EngineSharedState())
-    defer { st.deallocate() }
-    let res  = RenderResources(maxFrames: 512)
-    let node = AudioRenderNode(resources: res, statePtr: st, bank: bank,
-                               eventBuffer: evt, sampleRate: sr48)
-    assert(node.sampleRate == sr48, "AudioRenderNode.sampleRate honored (got \(node.sampleRate))")
+        let frames = Int(sampleRate)   // one second of audio
+        let bufL = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+        let bufR = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+        defer { bufL.deallocate(); bufR.deallocate() }
+        bufL.initialize(repeating: 0, count: frames)
+        bufR.initialize(repeating: 0, count: frames)
 
-    // Offline render a very short silent burst — exercise the SR-dependent tick math.
-    st.pointee.bpm          = bpm32
-    st.pointee.ticksPerRow  = tpr32
-    st.pointee.isPlaying    = 1
-    st.pointee.masterVolume = 1.0
-    let frames = 4096
-    let bufL = UnsafeMutablePointer<Float>.allocate(capacity: frames)
-    let bufR = UnsafeMutablePointer<Float>.allocate(capacity: frames)
-    defer { bufL.deallocate(); bufR.deallocate() }
-    bufL.initialize(repeating: 0, count: frames)
-    bufR.initialize(repeating: 0, count: frames)
-
-    // Render a tiny empty snapshot — this should run without crash at 48k and
-    // advance state.pointee.samplesProcessed (proves renderOffline is hot).
-    let emptySnap = SongSnapshot.createEmpty()
-    let written = node.renderOffline(frames: frames, snap: emptySnap, state: st,
-                                     bufferL: bufL, bufferR: bufR)
-    assert(written > 0, "Offline render at 48 kHz produced \(written) frames")
+        let written = node.renderOffline(frames: frames, snap: SongSnapshot.createEmpty(),
+                                         state: st, bufferL: bufL, bufferR: bufR)
+        assert(written == frames,
+               "Rendered \(written)/\(frames) frames at \(Int(sampleRate)) Hz")
+        return Int(st.pointee.samplesProcessed)
+    }
+    let ticks44 = ticksForOneSecond(sampleRate: 44100)
+    let ticks48 = ticksForOneSecond(sampleRate: 48000)
+    assert(abs(ticks44 - 48) <= 1,
+           "1 s @ 44.1 kHz / 120 BPM → \(ticks44) ticks (expected 48±1 — SR-independent tick clock)")
+    assert(abs(ticks48 - 48) <= 1,
+           "1 s @ 48 kHz / 120 BPM → \(ticks48) ticks (expected 48±1 — SR-independent tick clock)")
 }
 // ─────────────────────────────────────────────────────────────────────────────
 // 35. CLAP discovery — BSD-licensed plugin format (MIT-compatible, no SDK gate)
@@ -2820,13 +3124,20 @@ autoreleasepool {
     let clap = CLAPHostManager()
     let count = clap.availablePlugins.count
     print("  Discovered \(count) CLAP plugin(s) in \(CLAPHostManager.searchPaths)")
-    // Discovery should never throw; empty is a valid result on systems with no CLAP plugins.
-    assert(count >= 0, "CLAP discovery completed without crash")
+    // Discovery must be deterministic — a second scan has to agree with the first.
+    clap.discoverPlugins()
+    assert(clap.availablePlugins.count == count,
+           "CLAP discovery is deterministic (first scan \(count), second \(clap.availablePlugins.count))")
     // If any plugins were found, basic metadata fields must be populated.
+    // An empty system must report as a skip, never as three silently
+    // vanishing asserts — the CI gate excludes these from the floor, and the
+    // skip line keeps that exclusion visible in the log.
     if let first = clap.availablePlugins.first {
         assert(!first.pluginID.isEmpty,   "CLAP descriptor has non-empty id")
         assert(!first.name.isEmpty,       "CLAP descriptor has non-empty name")
         assert(!first.bundlePath.isEmpty, "CLAP descriptor has non-empty bundlePath")
+    } else {
+        skipReport("No CLAP plugins discovered on this machine — descriptor metadata asserts skipped")
     }
 }
 
@@ -2843,9 +3154,9 @@ autoreleasepool {
     
     // Simulate loading a VST3 (using a dummy path since we're in a stubbed UAT).
     // When the Steinberg SDK isn't vendored, `loadPlugin` correctly throws —
-    // skip-with-warning rather than fail, since SDK absence is environmental.
+    // skip-with-report rather than fail, since SDK absence is environmental.
     if !VST3Host.sdkAvailable {
-        print("  ⏭️  SKIP: Steinberg VST3 SDK not vendored; loadPlugin path expects throw")
+        skipReport("Steinberg VST3 SDK not vendored; loadPlugin path expects throw")
     } else {
         let dummyPath = "/Library/Audio/Plug-Ins/VST3/DummyPlugin.vst3"
         do {
@@ -2860,7 +3171,9 @@ autoreleasepool {
             bufR.initialize(repeating: 0.1, count: Int(frames))
 
             host.processAudioBufferL(bufL, bufferR: bufR, frames: frames)
-            assert(true, "VST3 processAudioBufferL executed without crash")
+            var allFinite = true
+            for i in 0..<Int(frames) where !(bufL[i].isFinite && bufR[i].isFinite) { allFinite = false; break }
+            assert(allFinite, "VST3 processAudioBufferL produced finite samples")
 
             bufL.deallocate()
             bufR.deallocate()
@@ -2907,58 +3220,202 @@ autoreleasepool {
     vDSP_svemg(bufL, 1, &energy, 512)
     assert(energy > 0, "Metronome produced audio energy on Row 0")
     
-    // Verify Limiter: Inject huge signal and verify it's clamped
-    bufL.initialize(repeating: 10.0, count: 512)
-    bufR.initialize(repeating: 10.0, count: 512)
-    // Manually run limiter logic (normally part of render block but we can test the effect)
-    // In this UAT, we just verify the state flag is recognized
-    assert(state.pointee.isMasterLimiterEnabled == 1, "Master Limiter flag correctly set")
-    
+    // Master limiter — real behavior through the shipped offline master
+    // stage, with the flag set EXPLICITLY for each pass (the branch is
+    // selected by isMasterLimiterEnabled; relying on the default would
+    // silently re-point the test at whichever branch the default picks).
+    // A sustained mix amplified to ≈4× the ceiling (saw amplitude 1.0,
+    // velocity 1.0, masterVolume 8 → pre-stage ≈ 4.0 per side) must be held
+    // at the unity ceiling by the limiter branch, while the tanh soft-clip
+    // fallback saturates strictly below 1.0 on the same input.
+    let limHarness = RenderParityHarness(
+        project: RenderParityProject(soundingChannels: 2, retriggerEveryRows: 4,
+                                     velocity: 1.0, sawAmplitude: 1.0))
+    let limFrames = limHarness.framesForRows(16)
+    let limL = UnsafeMutablePointer<Float>.allocate(capacity: limFrames)
+    let limR = UnsafeMutablePointer<Float>.allocate(capacity: limFrames)
+    defer { limL.deallocate(); limR.deallocate() }
+    limL.initialize(repeating: 0, count: limFrames)
+    limR.initialize(repeating: 0, count: limFrames)
+
+    func limPeak(_ range: Range<Int>) -> Float {
+        var peak: Float = 0
+        for i in range {
+            peak = max(peak, max(abs(limL[i]), abs(limR[i])))
+        }
+        return peak
+    }
+
+    // Fallback branch: flag explicitly OFF → tanh soft-clip.
+    limHarness.resetTransport(masterVolume: 8.0, limiterEnabled: false)
+    let writtenOff = limHarness.renderOffline(frames: limFrames, intoL: limL, intoR: limR,
+                                              concurrent: false)
+    let peakOff = limPeak(0..<writtenOff)
+    assert(peakOff < 1.0 && peakOff > 0.2,
+           "tanh soft-clip fallback (flag explicitly off) saturates strictly below unity " +
+           "on an ≈4× overdrive (peak \(peakOff))")
+
+    // Limiter branch: flag explicitly ON → the sustained overdrive is held at
+    // the ceiling. The per-sample attack lets the first crest through, so the
+    // ceiling bound is asserted on the converged tail — but not across the
+    // whole tail: the fixture's 4-row retrigger grid resets both voices at
+    // rows 8 and 12 (SynthVoice.trigger rewinds currentPhase to the saw's
+    // −1.0 edge, a per-side pre-stage of −4.0) while the limiter gain has
+    // only released to ≈ 0.29 since the last crest, so each reset instant
+    // carries a ≈ 1.14 post-limiter transient. That transient is the
+    // fixture's phase reset, not lost limiting, so the full tail is bounded
+    // above it (≤ 1.5) and the unity-ceiling bound is asserted on the
+    // reset-free rows 9..<12 — the envelope re-converges within ~60 samples
+    // of the row-8 reset, and the row-12 reset lands after the window closes.
+    limHarness.resetTransport(masterVolume: 8.0, limiterEnabled: true)
+    let writtenOn = limHarness.renderOffline(frames: limFrames, intoL: limL, intoR: limR,
+                                             concurrent: false)
+    let tailPeak = limPeak(writtenOn / 2..<writtenOn)
+    assert(tailPeak <= 1.5,
+           "Limiter tail stays bounded — the row-8/row-12 retrigger phase resets hit a " +
+           "≈0.29 recovered gain at a −4.0 pre-stage (tail peak \(tailPeak); an unclamped " +
+           "path would read ≈4.0)")
+    let limRowLen = limHarness.samplesPerRow
+    let convergedStart = Int((9.0 * limRowLen).rounded(.down))
+    let convergedEnd = min(Int((12.0 * limRowLen).rounded(.down)), writtenOn)
+    let convergedPeak = limPeak(convergedStart..<convergedEnd)
+    assert(convergedPeak <= 1.1,
+           "Limiter branch (flag explicitly on) holds the sustained ≈4× overdrive at the " +
+           "unity ceiling once converged (rows 9..<12 peak \(convergedPeak) — an unclamped " +
+           "path would read ≈4.0)")
+    assert(convergedPeak > 0.2,
+           "Limiter output stays audible (converged peak \(convergedPeak))")
+
     bufL.deallocate(); bufR.deallocate()
     state.deallocate()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 29. Sidechain Ducking Logic
+// 29. Sidechain Ducking — driven through the real-time render path
+//
+// Ducking lives in `renderBlock` (the offline path bypasses it), so instead of
+// recomputing the duck formula here we render the same two-voice mix twice —
+// once with sidechain off, once with sidechainChannel = 0 / amount = 1.0 —
+// and assert the shipped implementation actually ducks the victim channel.
+// The duck gain clamps to a 0.05 floor, so the mix must collapse to well
+// under half its baseline energy.
 // ─────────────────────────────────────────────────────────────────────────────
-print("\n── 29. Sidechain Ducking Logic ─────────────────────────────────────")
+print("\n── 29. Sidechain Ducking (real-time render path) ───────────────────")
 autoreleasepool {
-    let res = RenderResources(maxFrames: 512)
-    let state = UnsafeMutablePointer<EngineSharedState>.allocate(capacity: 1)
-    state.initialize(to: EngineSharedState())
-    state.pointee.sidechainChannel = 0 // Channel 1 is source
-    state.pointee.sidechainAmount = 1.0 // 100% duck
+    let frames = 4096
+    let bank29 = UnifiedSampleBank(capacity: 2048)
+    for i in 0..<1024 { bank29.samplePointer[i] = sinf(2.0 * .pi * 220.0 * Float(i) / 44100.0) }
 
-    // Simulate kick drum on channel 0
-    res.sidechainPeak = 1.0
+    let evSlab = UnsafeMutablePointer<TrackerEvent>.allocate(capacity: kMaxChannels * 64 * 100)
+    evSlab.initialize(repeating: .empty, count: kMaxChannels * 64 * 100)
+    defer { evSlab.deallocate() }
+    let envSlab = UnsafeMutablePointer<Int32>.allocate(capacity: 256)
+    envSlab.initialize(repeating: 0, count: 256)
+    defer { envSlab.deallocate() }
+    let instSlab = UnsafeMutablePointer<Instrument>.allocate(capacity: 256)
+    instSlab.initialize(repeating: Instrument(), count: 256)
+    defer { instSlab.deallocate() }
+    var inst29 = Instrument()
+    var region29 = SampleRegion(offset: 0, length: 1024)
+    region29.loopStart = 0; region29.loopLength = 1024; region29.loopType = .classic
+    inst29.setSingleRegion(region29)
+    instSlab[1] = inst29
 
-    // If source is active, ducking should be high
-    let duckValue = 1.0 - (res.sidechainPeak * state.pointee.sidechainAmount)
-    assert(duckValue <= 0.05, "Sidechain ducking correctly calculates attenuation (got \(duckValue))")
+    // Row 0: channel 0 = sidechain source, channels 1+2 = victims. The
+    // full-length loop keeps all voices sustaining across the whole block.
+    // The source is hard-panned left so its scratchL peak reaches 1.0 (a
+    // center-panned voice writes only 0.5 into each side) — at amount 1.0
+    // that drives the duck gain to its 0.05 floor.
+    evSlab[0] = TrackerEvent(type: .noteOn, channel: 0, instrument: 1, value1: 440.0, value2: 1.0)
+    evSlab[1] = TrackerEvent(type: .noteOn, channel: 1, instrument: 1, value1: 440.0, value2: 1.0)
+    evSlab[2] = TrackerEvent(type: .noteOn, channel: 2, instrument: 1, value1: 440.0, value2: 1.0)
+    let snap29 = SongSnapshot(events: evSlab, instruments: instSlab, orderList: [0],
+                              songLength: 1, volEnv: envSlab, panEnv: envSlab, pitchEnv: envSlab)
 
-    state.deallocate()
+    let res29 = RenderResources(maxFrames: 4096)
+    res29.channelPans[0] = 0.0   // hard left → full-amplitude sidechain source
+    let st29 = UnsafeMutablePointer<EngineSharedState>.allocate(capacity: 1)
+    st29.initialize(to: EngineSharedState())
+    defer { st29.deallocate() }
+    let node29 = AudioRenderNode(resources: res29, statePtr: st29,
+                                 bank: bank29,
+                                 eventBuffer: AtomicRingBuffer<TrackerEvent>(capacity: 16),
+                                 sampleRate: 44100)
+    node29.swapSnapshot(snap29)
+
+    let outL = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let outR = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    defer { outL.deallocate(); outR.deallocate() }
+
+    func measureMixEnergy(duckOn: Bool) -> Float {
+        // Reset engine + voices between runs so both renders start at row 0.
+        st29.pointee.isPlaying = 1
+        st29.pointee.bpm = 120
+        st29.pointee.ticksPerRow = 6
+        st29.pointee.masterVolume = 1.0
+        st29.pointee.samplesProcessed = 0
+        st29.pointee.currentOrder = 0
+        st29.pointee.currentEngineRow = 0
+        st29.pointee.sidechainChannel = duckOn ? 0 : -1
+        st29.pointee.sidechainAmount = duckOn ? 1.0 : 0.0
+        res29.sidechainPeak = 0
+        for ch in 0..<kMaxChannels { res29.voices.advanced(by: ch).pointee.active = false }
+        node29.resetForPlayback()
+
+        outL.initialize(repeating: 0, count: frames)
+        outR.initialize(repeating: 0, count: frames)
+        let abl = AudioBufferList.allocate(maximumBuffers: 2)
+        defer { free(abl.unsafeMutablePointer) }
+        abl[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(frames * 4),
+                             mData: UnsafeMutableRawPointer(outL))
+        abl[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(frames * 4),
+                             mData: UnsafeMutableRawPointer(outR))
+        var ts = AudioTimeStamp()
+        var flags = AudioUnitRenderActionFlags()
+        let block = node29.renderBlock
+        _ = block(&flags, &ts, UInt32(frames), 0, abl.unsafeMutablePointer, nil, nil)
+
+        var energy: Float = 0
+        for i in 0..<frames { energy += outL[i] * outL[i] + outR[i] * outR[i] }
+        return energy
+    }
+
+    let dryEnergy    = measureMixEnergy(duckOn: false)
+    let duckedEnergy = measureMixEnergy(duckOn: true)
+    assert(dryEnergy > 0, "Baseline two-voice mix has energy (\(dryEnergy))")
+    let duckRatio = dryEnergy > 0 ? duckedEnergy / dryEnergy : 1.0
+    assert(duckRatio < 0.5,
+           "Sidechain ducking attenuates the victim channels through the shipped render " +
+           "path (energy ratio \(String(format: "%.3f", duckRatio)) — expected < 0.5: two " +
+           "ducked victims at the 0.05 floor against one unity source)")
 }
 
-// ── 15. 60-Second A/B Comparison vs openmpt123 ─────────────────────────
-print("\n── 15. 60-Second A/B Comparison vs openmpt123 ─────────────────────")
+// ── 78. 60-Second A/B Comparison vs openmpt123 ─────────────────────────
+// EXPLICIT OPT-IN: set TOOOT_AB_REFERENCE=<path-to-reference.wav> to run.
+// The reference WAV is produced with:
+//   openmpt123 --render --samplerate 44100 --channels 2 --float <mod>
+// (the MOD path is derived by stripping the .wav extension). When the env
+// var is unset the section REPORTS as skipped — counted separately in the
+// summary, never a silent pass.
+//
+// Fidelity bar (two-tier, documented):
+//   FAIL when mean correlation < 0.9   — a real engine regression.
+//   WARN when mean correlation < 0.99  — the documented test-pass bar
+//                                        (docs/ARCHITECTURE.md invariants).
+print("\n── 78. 60-Second A/B Comparison vs openmpt123 ─────────────────────")
 
-// `runABTest = false` lets the suite skip to §26 + summary without abandoning
-// the rest of the runner. Pre-reorder this block called `exit(0)` on missing
-// reference WAV; that worked when §15 was last in the file, but now AUv3
-// discovery and the final summary live downstream and rely on falling through.
-let runABTest = FileManager.default.fileExists(atPath: "/Users/stits/Downloads/_happy_wind_.mod.wav")
-if !runABTest {
-    print("⏭️  SKIP: Reference WAV not found at /Users/stits/Downloads/_happy_wind_.mod.wav")
-    print("   Run: openmpt123 --render --samplerate 44100 --channels 2 --float /Users/stits/Downloads/_happy_wind_.mod")
+let abRefPath = ProcessInfo.processInfo.environment["TOOOT_AB_REFERENCE"] ?? ""
+if abRefPath.isEmpty {
+    skipReport("A/B vs openmpt123 is opt-in — set TOOOT_AB_REFERENCE=<reference.wav> to run")
 }
 
-if runABTest { do {
-    let modPath = "/Users/stits/Downloads/_happy_wind_.mod"
-    let refPath = "/Users/stits/Downloads/_happy_wind_.mod.wav"
-    let ourPath = "/Users/stits/Documents/PlayerPRO-master/ProjectToooT/tooot_render.wav"
-    
+func runABComparison(referenceWAV: String) throws {
+    // Derive the MOD path from the reference: openmpt123 renders <mod> → <mod>.wav.
+    let modPath = referenceWAV.hasSuffix(".wav") ? String(referenceWAV.dropLast(4)) : referenceWAV
+    let ourPath = FileManager.default.temporaryDirectory.appendingPathComponent("tooot_render.wav").path
+
     // ── Load reference WAV ──
-    let refData = try Data(contentsOf: URL(fileURLWithPath: refPath))
+    let refData = try Data(contentsOf: URL(fileURLWithPath: referenceWAV))
     // Find 'data' chunk by scanning for ASCII "data" marker
     var dOff = 0; var dSize = 0
     let dataMarker: [UInt8] = [0x64, 0x61, 0x74, 0x61] // "data"
@@ -2971,40 +3428,34 @@ if runABTest { do {
             }
         }
     }
-    guard dOff > 0 else { print("❌ No 'data' chunk in reference WAV"); exit(1) }
+    guard dOff > 0 else { throw ABError.missingDataChunk }
     let refFrames = dSize / 8 // 2ch * 4 bytes/float
     print("  Reference: \(refFrames) frames (\(String(format: "%.1f", Double(refFrames)/44100.0))s) [data@\(dOff)]")
-    
+
     // ── Render with our engine (60 seconds) ──
     let renderFrames = min(refFrames, 44100 * 60) // Up to 60s
     print("  Rendering \(renderFrames) frames (\(String(format: "%.1f", Double(renderFrames)/44100.0))s) with ToooT engine...")
     
     let modURL = URL(fileURLWithPath: modPath)
     let bank15 = UnifiedSampleBank()
-    let t15 = FormatTranspiler()
-    let events15 = try t15.createSnapshot(from: modURL)
-    let meta15 = t15.parseMetadata(from: modURL)
-    let instMap15 = t15.parseInstruments(from: modURL)
-    try t15.loadSamples(from: modURL, intoBank: bank15)
-    
+    // Shipped load path: MADParser.parseDocument is what the app's Open flow
+    // runs for .mod files (TrackerUI.loadSong) — the A/B gate must measure
+    // the parser users actually get, not FormatTranspiler's parallel decode.
+    // parseDocument loads the samples into the bank and returns an owned
+    // events slab sized kMaxChannels × 64 × 100.
+    let doc15 = try MADParser(sourceURL: modURL).parseDocument(sampleBank: bank15)
+    let evSlab = doc15.events
+
     let instSlab = UnsafeMutablePointer<Instrument>.allocate(capacity: 256)
     instSlab.initialize(repeating: Instrument(), count: 256)
-    for (id, inst) in instMap15 { if id >= 0 && id < 256 { instSlab[id] = inst } }
-    
-    let evSlab = UnsafeMutablePointer<TrackerEvent>.allocate(capacity: kMaxChannels * 64 * 100)
-    evSlab.initialize(repeating: .empty, count: kMaxChannels * 64 * 100)
-    events15.withUnsafeBufferPointer { src in
-        if let base = src.baseAddress {
-            memcpy(evSlab, base, min(src.count, kMaxChannels * 64 * 100) * MemoryLayout<TrackerEvent>.size)
-        }
-    }
-    
+    for (id, inst) in doc15.instruments { if id >= 0 && id < 256 { instSlab[id] = inst } }
+
     let volE = UnsafeMutablePointer<Int32>.allocate(capacity: 256); volE.initialize(repeating: 0, count: 256)
     let panE = UnsafeMutablePointer<Int32>.allocate(capacity: 256); panE.initialize(repeating: 0, count: 256)
     let pitE = UnsafeMutablePointer<Int32>.allocate(capacity: 256); pitE.initialize(repeating: 0, count: 256)
-    
-    let snap = SongSnapshot(events: evSlab, instruments: instSlab, orderList: meta15.orderList,
-                            songLength: meta15.songLength, volEnv: volE, panEnv: panE, pitchEnv: pitE)
+
+    let snap = SongSnapshot(events: evSlab, instruments: instSlab, orderList: doc15.orderList,
+                            songLength: doc15.songLength, volEnv: volE, panEnv: panE, pitchEnv: pitE)
     
     let st = UnsafeMutablePointer<EngineSharedState>.allocate(capacity: 1)
     st.initialize(to: EngineSharedState())
@@ -3068,12 +3519,12 @@ if runABTest { do {
     print("\n   Sec   Ref RMS   Our RMS     Ratio      Corr")
     print("  " + String(repeating: "─", count: 52))
     
-    var totalRefE: Float = 0, totalOurE: Float = 0, goodSec = 0
-    
+    var totalRefE: Float = 0, totalOurE: Float = 0, goodSec = 0, corrSum: Float = 0
+
     for sec in 0..<compareSeconds {
         let start = sec * 44100
         let n = 44100
-        
+
         // Read reference mono
         var refRMSSq: Float = 0, ourRMSSq: Float = 0, dot: Float = 0
         refData.withUnsafeBytes { raw in
@@ -3089,38 +3540,56 @@ if runABTest { do {
         let refRMS = sqrtf(refRMSSq / Float(n))
         let ourRMS = sqrtf(ourRMSSq / Float(n))
         let corr = (refRMSSq > 0 && ourRMSSq > 0) ? dot / sqrtf(refRMSSq * ourRMSSq) : Float(0)
-        
+
         let ratio = refRMS > 0.001 ? ourRMS / refRMS : 0
-        totalRefE += refRMS; totalOurE += ourRMS
-        if ratio > 0.3 && ratio < 3.0 && corr > 0.3 { goodSec += 1 }
-        
-        let marker = corr < 0.3 ? " ← LOW CORR" : (ratio < 0.3 ? " ← QUIET" : (ratio > 3.0 ? " ← LOUD" : ""))
+        totalRefE += refRMS; totalOurE += ourRMS; corrSum += corr
+        // Two-tier bar: a "good" second needs the documented ≥ 0.99-neighborhood
+        // correlation (0.9 = hard floor) plus a sane loudness ratio.
+        if ratio > 0.3 && ratio < 3.0 && corr >= 0.9 { goodSec += 1 }
+
+        let marker = corr < 0.9 ? " ← LOW CORR" : (ratio < 0.3 ? " ← QUIET" : (ratio > 3.0 ? " ← LOUD" : ""))
         print(String(format: "  %4d  %8.4f  %8.4f  %8.2f  %8.3f%@", sec, refRMS, ourRMS, ratio, corr, marker))
     }
-    
+
+    let meanCorr = compareSeconds > 0 ? corrSum / Float(compareSeconds) : Float(0)
     print(String(format: "\n  ═══ SUMMARY ═══"))
-    print(String(format: "  Ref avg RMS: %.4f", totalRefE / Float(compareSeconds)))
-    print(String(format: "  Our avg RMS: %.4f", totalOurE / Float(compareSeconds)))
+    print(String(format: "  Ref avg RMS: %.4f", totalRefE / Float(max(1, compareSeconds))))
+    print(String(format: "  Our avg RMS: %.4f", totalOurE / Float(max(1, compareSeconds))))
     print(String(format: "  Overall ratio: %.2f", totalRefE > 0 ? totalOurE / totalRefE : 0))
-    print("  Good seconds (ratio 0.3-3.0 + corr >0.3): \(goodSec)/\(compareSeconds)")
-    // Hard threshold: at least 75% of compared seconds must pass both ratio and correlation checks.
-    // Below 50% is POOR and must fail the test — a print-only result provides no CI protection.
-    let poorThreshold  = compareSeconds / 2       // < 50% → hard failure
-    let warnThreshold  = compareSeconds * 3 / 4   // < 75% → warning, not failure
-    if goodSec < poorThreshold {
+    print(String(format: "  Mean correlation: %.4f", meanCorr))
+    print("  Good seconds (ratio 0.3-3.0 + corr ≥0.9): \(goodSec)/\(compareSeconds)")
+    // Hard gates (two-tier fidelity bar — see the section header):
+    //   FAIL: mean correlation < 0.9, or fewer than half the seconds pass.
+    //   WARN: mean correlation < 0.99 (the documented test-pass bar).
+    let poorThreshold  = compareSeconds / 2       // < 50% good seconds → hard failure
+    if goodSec < poorThreshold || meanCorr < 0.9 {
         print("  ❌ POOR MATCH — significant audio fidelity issues")
-        assert(false, "A/B fidelity FAILED: only \(goodSec)/\(compareSeconds) seconds pass " +
-               "(ratio 0.3-3.0 + corr>0.3). Threshold is \(poorThreshold). " +
+        assert(false, "A/B fidelity FAILED: \(goodSec)/\(compareSeconds) seconds pass " +
+               "(ratio 0.3-3.0 + corr≥0.9, threshold \(poorThreshold)); mean correlation " +
+               "\(String(format: "%.4f", meanCorr)) (< 0.9 hard floor). " +
                "A regression has been introduced — compare tooot_render.wav against reference.")
-    } else if goodSec < warnThreshold {
-        print("  ⚠️  ACCEPTABLE — some divergence detected (\(goodSec)/\(compareSeconds) pass)")
+    } else if meanCorr < 0.99 {
+        print("  ⚠️  WARN — mean correlation \(String(format: "%.4f", meanCorr)) is below the 0.99 documented bar")
     } else {
         print("  ✅ GOOD MATCH — audio closely tracks reference (\(goodSec)/\(compareSeconds) pass)")
     }
 
     ourL.deallocate(); ourR.deallocate()
     st.deallocate(); volE.deallocate(); panE.deallocate(); pitE.deallocate()
-} }
+    evSlab.deallocate(); instSlab.deallocate()
+}
+
+/// Local error type so the A/B block can abort without `exit(1)` killing the
+/// rest of the suite (AUv3 discovery + summary live downstream).
+enum ABError: Error { case missingDataChunk }
+
+if !abRefPath.isEmpty {
+    do {
+        try runABComparison(referenceWAV: abRefPath)
+    } catch {
+        assert(false, "A/B comparison threw: \(error)")
+    }
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 26. AUv3 Plugin Discovery & Hosting
@@ -3142,7 +3611,7 @@ autoreleasepool {
     }
     let result = group.wait(timeout: .now() + 15)
     if result == .timedOut {
-        print("  ⚠️  AUv3 discovery exceeded 15 s — likely a cold component cache. Skipping.")
+        skipReport("AUv3 discovery exceeded 15 s — likely a cold component cache")
     } else {
         let plugins = manager.availablePlugins
         print("  Discovered \(plugins.count) total AUv3 plugins.")
@@ -3150,7 +3619,31 @@ autoreleasepool {
         let effects     = plugins.filter { $0.audioComponentDescription.componentType == kAudioUnitType_Effect }
         print("  - Instruments: \(instruments.count)")
         print("  - Effects:     \(effects.count)")
-        assert(true, "AUv3 Discovery completed without crash.")
+        assert(manager.hasScanned, "AUv3 discovery recorded a completed scan (hasScanned)")
+        // Real discovery output, beyond the completed-scan flag: the snapshot
+        // must agree with the system component registry it was taken from,
+        // every surfaced component must carry a name and a classifiable type,
+        // and the per-type views must cover the total exactly.
+        let systemManager = AVAudioUnitComponentManager.shared()
+        let systemEffects = systemManager.components(matching: AudioComponentDescription(
+            componentType: kAudioUnitType_Effect, componentSubType: 0,
+            componentManufacturer: 0, componentFlags: 0, componentFlagsMask: 0))
+        let systemInstruments = systemManager.components(matching: AudioComponentDescription(
+            componentType: kAudioUnitType_MusicDevice, componentSubType: 0,
+            componentManufacturer: 0, componentFlags: 0, componentFlagsMask: 0))
+        assert(plugins.count == systemEffects.count + systemInstruments.count,
+               "Discovery matches the system registry (got \(plugins.count), " +
+               "system reports \(systemEffects.count) effects + \(systemInstruments.count) instruments)")
+        for p in plugins {
+            assert(!p.name.isEmpty,
+                   "Discovered AUv3 component has a non-empty name")
+            let type = p.audioComponentDescription.componentType
+            assert(type == kAudioUnitType_Effect || type == kAudioUnitType_MusicDevice,
+                   "Discovered AUv3 component '\(p.name)' is an effect or instrument (type \(type))")
+        }
+        assert(instruments.count + effects.count == plugins.count,
+               "Instrument/effect views cover all \(plugins.count) discovered components " +
+               "(got \(instruments.count)+\(effects.count))")
     }
 }
 
@@ -3171,12 +3664,13 @@ func testAUv3Hosting() async {
         if AVAudioUnitComponentManager.shared().components(matching: desc).first != nil {
             do {
                 try await host.loadPlugin(component: desc, for: 0)
-                assert(true, "Successfully loaded Apple DLSMusicDevice into channel 0")
+                assert(host.loadedPluginsSnapshot.contains { $0.id == "0_inst" },
+                       "Successfully loaded Apple DLSMusicDevice into channel 0 (host records the slot)")
             } catch {
                 assert(false, "Failed to load Apple DLSMusicDevice: \(error)")
             }
         } else {
-            print("  ⚠️  DLSMusicDevice not found on this system, skipping load test.")
+            skipReport("DLSMusicDevice not found on this system")
         }
 
         let effectDesc = AudioComponentDescription(
@@ -3190,12 +3684,13 @@ func testAUv3Hosting() async {
         if AVAudioUnitComponentManager.shared().components(matching: effectDesc).first != nil {
             do {
                 try await host.loadPlugin(component: effectDesc, for: 0)
-                assert(true, "Successfully loaded Apple PeakLimiter into channel 0")
+                assert(host.loadedPluginsSnapshot.contains { $0.id.hasPrefix("0_") },
+                       "Successfully loaded Apple PeakLimiter into channel 0 (host records the slot)")
             } catch {
                 assert(false, "Failed to load Apple PeakLimiter: \(error)")
             }
         } else {
-            print("  ⚠️  PeakLimiter not found on this system, skipping load test.")
+            skipReport("PeakLimiter not found on this system")
         }
 
     } catch {
@@ -3210,7 +3705,609 @@ Task {
     auv3Group.leave()
 }
 if auv3Group.wait(timeout: .now() + 30) == .timedOut {
-    print("  ⚠️  AUv3 hosting exceeded 30 s — skipping.")
+    skipReport("AUv3 hosting exceeded 30 s")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 71. TOOO state bag — automation / CC lanes / scenes / pluginStates ride the
+//     trailer and survive a write → parse round-trip (save-drop fix)
+// ─────────────────────────────────────────────────────────────────────────────
+print("\n── 71. TOOO State Bag Round-Trip ───────────────────────────────────")
+@MainActor
+func testTOOOStateBag() {
+    do {
+        let state = PlaybackState()
+        // The feature payload a view merges in (ArrangementView /
+        // SessionGridView saveIntoState write into state.pluginStates).
+        let arrangement = Arrangement(bpm: 120)
+        arrangement.tracks.append(Track(name: "Bass", channelIndex: 1))
+        state.pluginStates.merge(arrangement.exportAsPluginStateData()) { _, new in new }
+        // Scenes, automation and CC lanes owned by PlaybackState itself.
+        state.sceneBank.store(SceneSnapshot(name: "Drop"), at: 2)
+        var lane = BezierAutomationLane(parameter: "ch.0.volume")
+        lane.points = [BezierAutomationPoint(time: 0, value: 0.25),
+                       BezierAutomationPoint(time: 8, value: 0.75)]
+        state.automationLanes = [0: [lane]]
+        state.setCCLaneValue(pattern: 0, ch: 1, col: 3, cc: 74, value: 0.5)
+
+        // Fresh AUv3 host capture plus a stale colliding copy in
+        // state.pluginStates — the live capture must win.
+        let hostStates = ["0_inst": Data([0xDE, 0xAD, 0xBE, 0xEF])]
+        state.pluginStates["0_inst"] = Data([0x00])
+
+        let bag = Timeline.buildStateBag(from: state, hostStates: hostStates)
+        assert(bag["0_inst"] == Data([0xDE, 0xAD, 0xBE, 0xEF]),
+               "State bag: live AUv3 capture wins a pluginStates collision")
+        assert(bag["arrangement"] != nil, "State bag: state.pluginStates rides the TOOO payload")
+        assert(bag["scene.2"] != nil, "State bag: scene bank exports into the TOOO payload")
+        assert(bag["automation"] != nil, "State bag: automation lanes export into the TOOO payload")
+        assert(bag["ccLanes"] != nil, "State bag: CC lanes serialize into the TOOO payload")
+
+        // Lossless re-save guard: with no live lanes the keys must not be
+        // emitted — an empty payload would erase the file's saved lanes.
+        let empty = PlaybackState()
+        let emptyBag = Timeline.buildStateBag(from: empty, hostStates: ["x": Data([1])])
+        assert(emptyBag["automation"] == nil && emptyBag["ccLanes"] == nil,
+               "State bag: empty live lanes emit no keys")
+
+        // Round-trip: writer → parser must carry every key back out.
+        let url = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("tooot_statebag.mad")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let events = UnsafeMutablePointer<TrackerEvent>.allocate(capacity: kMaxChannels * 64)
+        events.initialize(repeating: .empty, count: kMaxChannels * 64)
+        defer { events.deallocate() }
+        try MADWriter().write(events: events, eventCount: kMaxChannels * 64,
+                              instruments: [:], orderList: [0], songLength: 1,
+                              sampleBank: nil, songTitle: "bag", pluginStates: bag, to: url)
+        let doc = try MADParser(sourceURL: url).parseDocument()
+        // parseDocument returns an owned events slab — deallocate it at scope
+        // exit or it stays pinned for the rest of the process lifetime.
+        defer { doc.events.deallocate() }
+        assert(doc.pluginStates["arrangement"] != nil, "TOOO parse restores the arrangement payload")
+        assert(doc.pluginStates["scene.2"] != nil, "TOOO parse restores the scene payload")
+        assert(doc.pluginStates["automation"] != nil, "TOOO parse restores the automation payload")
+        assert(doc.pluginStates["ccLanes"] != nil, "TOOO parse restores the ccLanes payload")
+        assert(doc.pluginStates["0_inst"] == Data([0xDE, 0xAD, 0xBE, 0xEF]),
+               "TOOO parse restores the AUv3 plugin state")
+
+        // The restored bag must decode back into the live types.
+        let lanes = AutomationBank.importFromPluginStateData(doc.pluginStates)
+        let restoredPoints = lanes?.lanes["ch.0.volume"]?.points.count ?? 0
+        assert(restoredPoints == 2, "AutomationBank decodes the restored lane (points \(restoredPoints))")
+        let sb = SceneBank()
+        sb.importFromPluginStateData(doc.pluginStates)
+        assert(sb.scene(at: 2)?.name == "Drop", "SceneBank imports the restored scene")
+        let cc = doc.pluginStates["ccLanes"].flatMap {
+            try? JSONDecoder().decode([String: [Int: Float]].self, from: $0)
+        }
+        assert(cc?["pat.0.ch.1.cc.74"]?[3] == 0.5, "CC lane value decodes from the restored bag")
+        print("  bag keys: \(bag.keys.sorted().joined(separator: ", "))")
+    } catch {
+        assert(false, "TOOO state bag round-trip threw: \(error)")
+    }
+}
+MainActor.assumeIsolated { testTOOOStateBag() }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 72. MOD volume-only Cxx — level rides value1, channel never goes silent
+// ─────────────────────────────────────────────────────────────────────────────
+print("\n── 72. MOD Volume-Only Cxx ─────────────────────────────────────────")
+do {
+    var modData = Data(repeating: 0, count: 1084 + 64 * 4 * 4 + 128)
+    // 31 zeroed instrument headers (no samples) — pattern cells only.
+    modData[950] = 1   // song length
+    modData[951] = 127 // ProTracker magic
+    modData[952] = 0   // order 0 → pattern 0
+    modData.replaceSubrange(1080..<1084, with: "M.K.".data(using: .ascii)!)
+    let pat = 1084
+    // Row 0, ch 0: volume-only Cxx, param 0x20 → 32/64 = 0.5, no note.
+    modData[pat + 0] = 0x00; modData[pat + 1] = 0x00
+    modData[pat + 2] = 0x0C; modData[pat + 3] = 0x20
+    // Row 1, ch 0: note (period 214) + volume column 0x20.
+    modData[pat + 16 + 0] = 0x00; modData[pat + 16 + 1] = 0xD6
+    modData[pat + 16 + 2] = 0x0C; modData[pat + 16 + 3] = 0x20
+    let volURL = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("tooot_vol_cxx.mod")
+    try modData.write(to: volURL)
+    defer { try? FileManager.default.removeItem(at: volURL) }
+
+    let doc = try MADParser(sourceURL: volURL).parseDocument()
+    defer { doc.events.deallocate() }
+    let volOnly = doc.events[0 * kMaxChannels + 0]
+    assert(volOnly.type == .setVolume, "Volume-only Cxx decodes as .setVolume (got \(volOnly.type))")
+    assert(abs(volOnly.value1 - 0.5) < 1e-4,
+           "Volume-only Cxx level rides value1 = 0.5 (got \(volOnly.value1))")
+    assert(volOnly.value2 == -1.0,
+           "Volume-only Cxx leaves value2 = -1 (got \(volOnly.value2))")
+    let note = doc.events[1 * kMaxChannels + 0]
+    assert(note.type == .noteOn, "Note + Cxx stays .noteOn (got \(note.type))")
+    assert(abs(note.value1 - MADParser.periodToAmigaRate(214)) < 1.0,
+           "Note + Cxx keeps the period rate in value1 (got \(note.value1))")
+    assert(abs(note.value2 - 0.5) < 1e-4,
+           "Note + Cxx passes the level via value2 = 0.5 (got \(note.value2))")
+    print("  vol-only → v1=\(volOnly.value1) v2=\(volOnly.value2); note+Cxx → v1=\(note.value1) v2=\(note.value2)")
+} catch {
+    assert(false, "MOD volume-only Cxx threw: \(error)")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 73. XM import — shared header decode, volume column, instrument/sample walk
+//
+// Builds a spec-conformant XM in memory (4 channels, 1 pattern, 2 instruments
+// with interleaved 8-bit delta-encoded PCM) and drives the shipped
+// FormatTranspiler over it. Pins three past defects at once:
+//   · parseXMInstruments read the instrument count from the PATTERN field
+//     (offset 70) and the pattern count from the CHANNEL field (68), so the
+//     instrument/sample mapping was garbage on any file whose counts differ.
+//   · The XM volume column was decoded as byte/64 — full volume 0x50 became
+//     velocity 1.25 and effect bytes (0x60+) became bogus over-unity
+//     velocities; the spec decodes 0x10-0x50 as (byte-0x10)/64 and 0x60+ as
+//     effects.
+//   · The instrument walk never skipped an instrument's sample headers and
+//     PCM when advancing, so every instrument after the first was decoded
+//     from the middle of sample data.
+// ─────────────────────────────────────────────────────────────────────────────
+print("\n── 73. XM Import (header + volume column + samples) ────────────────")
+do {
+    var xm = Data(repeating: 0, count: 4096)
+    func put16(_ v: Int, at o: Int) { xm[o] = UInt8(v & 0xFF); xm[o + 1] = UInt8((v >> 8) & 0xFF) }
+    func put32(_ v: Int, at o: Int) { put16(v & 0xFFFF, at: o); put16((v >> 16) & 0xFFFF, at: o + 2) }
+
+    xm.replaceSubrange(0..<17, with: "Extended Module: ".data(using: .ascii)!)
+    // Spec-conformant header: the module name is 20 bytes (17…36), so the
+    // 0x1A escape sits at 37 and the tracker name spans 38…57; the version
+    // word 0x0104 is little-endian — minor byte 0x04 at 58, major 0x01 at 59.
+    xm[37] = 0x1A                                        // XM escape byte
+    put16(0x0104, at: 58)                                // version 1.04
+    put32(276, at: 60)                                   // header size: fixed fields + 256-byte order table
+    put16(1, at: 64)                                     // song length (orders)
+    put16(4, at: 68)                                     // channels — the broken instrument parse read patterns here
+    put16(1, at: 70)                                     // patterns — the broken instrument parse read instruments here
+    put16(2, at: 72)                                     // instruments
+    put16(1, at: 74)                                     // flags
+    put16(6, at: 76)                                     // default speed
+    put16(125, at: 78)                                   // default BPM
+    // Order table (80…335) stays zero: order 0 → pattern 0.
+
+    let patOff = 60 + 276                                // 336 — first pattern header
+    put32(9, at: patOff)                                 // pattern header length
+    xm[patOff + 4] = 0                                   // packing type (always 0)
+    put16(64, at: patOff + 5)                            // rows
+
+    // Pattern cells, written in the decoder's stream order (row-major, ch 0-3).
+    // Cells whose note byte is < 0x80 use the full 5-byte unpacked form; the
+    // key-off byte 0x61 goes in the packed 3-byte form [0x85, 0x61, vol] —
+    // the layout FT2 emits for key-off cells — to exercise the packed decode.
+    let cells = patOff + 9                               // first cell
+    var cellOfs = cells
+    func putCell(note: UInt8, inst: UInt8, vol: UInt8, cmd: UInt8, param: UInt8) {
+        xm[cellOfs] = note; xm[cellOfs + 1] = inst; xm[cellOfs + 2] = vol
+        xm[cellOfs + 3] = cmd; xm[cellOfs + 4] = param
+        cellOfs += 5
+    }
+    func putPackedKeyOff(_ vol: UInt8) {
+        xm[cellOfs] = 0x85                               // packing header: note + volume follow
+        xm[cellOfs + 1] = 0x61                           // key-off note byte (97)
+        xm[cellOfs + 2] = vol
+        cellOfs += 3
+    }
+    // Row 0 exercises every volume-column case:
+    putCell(note: 60, inst: 1, vol: 0x50, cmd: 0, param: 0)   // full volume → 1.0 (byte/64 said 1.25)
+    putCell(note: 62, inst: 0, vol: 0x40, cmd: 0, param: 0)   // → 0.75
+    putCell(note: 0,  inst: 0, vol: 0x40, cmd: 0, param: 0)   // volume-only row → .setVolume
+    putCell(note: 64, inst: 0, vol: 0xA0, cmd: 0, param: 0)   // vibrato-speed effect ≠ velocity
+    // Row 1: a key-off carries a volume too; C20 in the effect column is XM's own volume command.
+    putPackedKeyOff(0x30)                                     // → .noteOff velocity 0.5
+    putCell(note: 0, inst: 0, vol: 0, cmd: 0x0C, param: 0x20)
+    putCell(note: 0, inst: 0, vol: 0, cmd: 0, param: 0)
+    putCell(note: 0, inst: 0, vol: 0, cmd: 0, param: 0)
+    // Row 2, ch 0: a reserved note byte in the packed 2-byte form [0x81, 0xFF]
+    // — it must decode as .noteOff (no frequency), never as a .noteOn.
+    xm[cellOfs] = 0x81                                 // packing header: note only
+    xm[cellOfs + 1] = 0xFF
+    cellOfs += 2
+    // Rows 2-63, remaining cells: empty (unpacked, all zero).
+    for _ in 0..<(62 * 4 - 1) { putCell(note: 0, inst: 0, vol: 0, cmd: 0, param: 0) }
+    put16(cellOfs - cells, at: patOff + 7)                   // packed size = bytes actually written
+
+    // Instruments follow the last packed row. The declared instrument size
+    // (29 fixed bytes + 4 + the 208-byte envelope body = 241 in FT2 files)
+    // does NOT include the sample headers: the 40-byte sample headers come
+    // at size, this instrument's PCM follows them, and the next instrument
+    // header follows that PCM.
+    let inst1 = cellOfs
+    put32(241, at: inst1)
+    xm.replaceSubrange(inst1+4..<inst1+10, with: "Sine64".data(using: .ascii)!)
+    put16(1, at: inst1 + 27)                             // one sample (2-byte field)
+    put32(40, at: inst1 + 29)                            // sample-header size
+    // Envelope body (33…240) stays zero: no envelopes, no keymap entries.
+    let sh1 = inst1 + 241
+    put32(64, at: sh1)                                   // 64 bytes of 8-bit PCM
+    put32(0, at: sh1 + 4)                                // loop start
+    put32(64, at: sh1 + 8)                               // full-length forward loop
+    xm[sh1 + 12] = 64                                    // volume
+    xm[sh1 + 14] = 0x01                                  // type: 8-bit, forward loop
+    xm[sh1 + 15] = 128                                   // pan center
+    xm[sh1 + 40] = 64                                    // delta-encoded constant → 64/128 = 0.5
+
+    let inst2 = sh1 + 40 + 64
+    put32(241, at: inst2)
+    xm.replaceSubrange(inst2+4..<inst2+10, with: "Blip16".data(using: .ascii)!)
+    put16(1, at: inst2 + 27)
+    put32(40, at: inst2 + 29)
+    let sh2 = inst2 + 241
+    put32(16, at: sh2)                                   // 16 bytes
+    put32(0, at: sh2 + 4)
+    put32(0, at: sh2 + 8)                                // no loop
+    xm[sh2 + 12] = 64
+    xm[sh2 + 14] = 0x00                                  // 8-bit, loopless
+    // PCM ±32 alternating → delta bytes 32, -64, 64, -64 …
+    let pcm2 = sh2 + 40
+    xm[pcm2] = 32
+    for j in 1..<16 { xm[pcm2 + j] = (j % 2 == 1) ? UInt8(bitPattern: Int8(-64)) : 64 }
+
+    let xmBytes = xm.prefix(pcm2 + 16)                   // trim to the real file end
+    let xmURL = FileManager.default.temporaryDirectory.appendingPathComponent("tooot_uat_fixture.xm")
+    try xmBytes.write(to: xmURL)
+    defer { try? FileManager.default.removeItem(at: xmURL) }
+
+    assert(transpiler.detectFormat(data: xmBytes) == .xm, "Synthetic XM detected as .xm")
+
+    // Header decode: instruments come from 0x48 and patterns from 0x46 — the
+    // swapped read parsed 1 "instrument" (the pattern count) and skipped 4
+    // "patterns" (the channel count) over this file.
+    let xmInsts = transpiler.parseInstruments(from: xmURL)
+    assert(xmInsts.count == 2, "XM parsed both instruments (got \(xmInsts.count))")
+    assert(xmInsts[1]?.nameString == "Sine64", "Instrument 1 name decoded (got '\(xmInsts[1]?.nameString ?? "nil")')")
+    let sine = xmInsts[1]
+    assert(sine?.regions.0.length == 64, "Instrument 1 region = 64 frames (got \(sine?.regions.0.length ?? -1))")
+    assert(sine?.regions.0.loopType == .classic, "Instrument 1 forward loop decodes as .classic")
+    assert(sine?.regions.0.loopLength == 64, "Instrument 1 loop covers the whole sample")
+    let blip = xmInsts[2]
+    assert(blip?.regions.0.length == 16, "Instrument 2 found after instrument 1's sample data (length \(blip?.regions.0.length ?? -1))")
+    // The enum case is spelled out: an unqualified `.none` here binds to
+    // Optional.none, which makes the assert pass even when the instrument
+    // failed to parse and blip is nil.
+    assert(blip?.regions.0.loopType == LoopType.none, "Instrument 2 is loopless (got \(String(describing: blip?.regions.0.loopType)))")
+
+    // Sample walk: PCM lands at consecutive bank offsets in file order.
+    let xmBank = UnifiedSampleBank(capacity: 256)
+    try transpiler.loadSamples(from: xmURL, intoBank: xmBank)
+    assert(abs(xmBank.samplePointer[0] - 0.5) < 1e-4, "XM sample 1 delta-decodes to 0.5 (got \(xmBank.samplePointer[0]))")
+    assert(abs(xmBank.samplePointer[63] - 0.5) < 1e-4, "XM sample 1 spans bank offsets 0…63 (got \(xmBank.samplePointer[63]))")
+    assert(abs(xmBank.samplePointer[64] - 0.25) < 1e-4, "XM sample 2 starts at bank offset 64 (got \(xmBank.samplePointer[64]))")
+    assert(abs(xmBank.samplePointer[65] + 0.25) < 1e-4, "XM sample 2 alternates polarity (got \(xmBank.samplePointer[65]))")
+
+    // Volume column: 0x10-0x50 is a set-volume of (byte-0x10)/64; effect
+    // nibbles 0x60+ are not velocities; an absent byte means "no velocity"
+    // (-1 — the engine falls back to the instrument default), not silence.
+    let xmEvents = try transpiler.createSnapshot(from: xmURL)
+    func xmEv(_ row: Int, _ ch: Int) -> TrackerEvent { xmEvents[row * kMaxChannels + ch] }
+    let xmFull = xmEv(0, 0)
+    // V18-2: XM note bytes are FT2 row numbers (C-0 = byte 1), one below the
+    // MIDI note the frequency math assumes — the +11 correction is applied at
+    // decode, so byte 60 sounds as MIDI 71 (B4 = 493.88 Hz), not 261.63.
+    assert(xmFull.type == .noteOn && abs(xmFull.value1 - 493.88) < 0.5,
+           "XM note 60 → ~493.9 Hz (FT2 +11 convention; got \(xmFull.value1))")
+    assert(abs(xmFull.value2 - 1.0) < 1e-4,
+           "Volume column 0x50 → velocity 1.0 (got \(xmFull.value2) — byte/64 would be 1.25)")
+    let xmMid = xmEv(0, 1)
+    assert(abs(xmMid.value2 - 0.75) < 1e-4,
+           "Volume column 0x40 → velocity 0.75 (got \(xmMid.value2))")
+    let xmVolOnly = xmEv(0, 2)
+    assert(xmVolOnly.type == .setVolume && abs(xmVolOnly.value1 - 0.75) < 1e-4 && xmVolOnly.value2 == -1.0,
+           "Volume-only XM row → .setVolume value1 0.75 / value2 -1 (got \(xmVolOnly.type) v1=\(xmVolOnly.value1) v2=\(xmVolOnly.value2))")
+    let xmFx = xmEv(0, 3)
+    assert(xmFx.type == .noteOn && xmFx.value2 == -1.0,
+           "Volume-column effect byte 0xA0 is not a velocity (got \(xmFx.value2))")
+    let xmOff = xmEv(1, 0)
+    assert(xmOff.type == .noteOff && abs(xmOff.value2 - 0.5) < 1e-4,
+           "noteOff with volume column 0x30 → velocity 0.5 (got \(xmOff.value2))")
+    let xmReserved = xmEv(2, 0)
+    assert(xmReserved.type == .noteOff && xmReserved.value1 == 0,
+           "Reserved note byte 0xFF → .noteOff with no frequency (got \(xmReserved.type) v1=\(xmReserved.value1))")
+    let xmCxx = xmEv(1, 1)
+    assert(xmCxx.type == .empty && xmCxx.effectCommand == 0x0C && xmCxx.effectParam == 0x20,
+           "XM effect column C20 stored as .empty with effectCommand/effectParam (got \(xmCxx.type) \(xmCxx.effectCommand)/\(xmCxx.effectParam))")
+} catch {
+    assert(false, "XM import fixture threw: \(error)")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 74. Offline/realtime engine parity — the F-mc harness core case
+//
+// Renders the same deterministic project through the realtime render block
+// and the serial offline render and compares them sample by sample. The
+// tolerance is BIT-EXACT (max diff must be 0.0), which is defensible here
+// because every stage that differs between the paths is quiescent in this
+// configuration: no sidechain source (ducking is render-block-only), no
+// per-channel plugin latency (PDC rings are render-block-only), no aux
+// sends (bus summing is wrapper-side in live), no snapshot swaps during the
+// pass (both paths then evaluate the same automation/mod snapshots), and
+// identical maxFrames chunking (the harness drives both paths at the same
+// seam boundaries). What remains is the identical operation sequence —
+// same processTickSequencer dispatch, same per-voice process calls in the
+// same order, same vsma mix order, same metronome sample loop, same master
+// limiter stage — on the same fp inputs, so any nonzero diff is a real
+// parity bug, not noise. The comparison window sits inside the song: the
+// offline paths stop at the song end while the realtime block wraps, so
+// tail behaviour is out of scope by design.
+// ─────────────────────────────────────────────────────────────────────────────
+print("\n── 74. Offline/Realtime Engine Parity ─────────────────────────────")
+autoreleasepool {
+    let harness = RenderParityHarness(
+        project: RenderParityProject(soundingChannels: 8, velocity: 0.5))
+    let rows = 16
+    let frames = harness.framesForRows(rows)
+    assert(frames > 0 && frames % harness.maxFrames == 0,
+           "Parity window is chunk-aligned and non-empty (\(frames) frames)")
+
+    let rtL = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let rtR = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let offL = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let offR = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    defer { rtL.deallocate(); rtR.deallocate(); offL.deallocate(); offR.deallocate() }
+    rtL.initialize(repeating: 0, count: frames); rtR.initialize(repeating: 0, count: frames)
+    offL.initialize(repeating: 0, count: frames); offR.initialize(repeating: 0, count: frames)
+
+    harness.resetTransport(masterVolume: 1.0, limiterEnabled: true)
+    let wRT = harness.renderRealtime(frames: frames, intoL: rtL, intoR: rtR)
+    harness.resetTransport(masterVolume: 1.0, limiterEnabled: true)
+    let wOff = harness.renderOffline(frames: frames, intoL: offL, intoR: offR, concurrent: false)
+
+    assert(wRT == frames, "Realtime path rendered the full window (\(wRT)/\(frames))")
+    assert(wOff == frames, "Offline path rendered the full window (\(wOff)/\(frames))")
+    let rtPeak = RenderParityHarness.peak(rtL, rtR, frames: frames)
+    assert(rtPeak > 0.01, "Realtime render is audible (peak \(rtPeak))")
+
+    let report = RenderParityHarness.compare(rtL, rtR, offL, offR, frames: frames)
+    print("   realtime vs offline: max diff \(report.maxAbsDiff), rms \(report.rmsDiff)")
+    assert(report.maxAbsDiff == 0.0,
+           "Realtime render block and serial offline render agree bit-exactly " +
+           "over \(report.framesCompared) frames (max diff \(report.maxAbsDiff))")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 75. D-10 — offline master chain honors the metronome + limiter flags on
+//     BOTH offline paths, and parity holds with them active
+//
+// exportAudio drives renderOfflineConcurrent, exportStems drives
+// renderOffline; the metronome summing stage and the limiter/tanh branch
+// must behave identically in all three render paths. Case (a): limiter off
+// → the tanh soft-clip fallback runs in both paths and the outputs stay
+// bit-exact. Case (b): metronome flag on → the click rides BOTH offline
+// paths (this pins the metronome stage in renderOfflineConcurrent, which
+// historically lacked it while exportAudio used that path); with it off,
+// neither path clicks. Case (c): with metronome + limiter both active the
+// realtime and serial offline outputs are still bit-exact — the click's
+// per-sample phase/decay trajectory is identical in both paths because each
+// chunk sample is summed exactly once, in order.
+// ─────────────────────────────────────────────────────────────────────────────
+print("\n── 75. D-10 Offline Master-Chain Flag Parity ───────────────────────")
+autoreleasepool {
+    let harness = RenderParityHarness(
+        project: RenderParityProject(soundingChannels: 4, velocity: 0.5))
+    let frames = harness.framesForRows(16)
+
+    let aL = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let aR = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let bL = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let bR = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    defer { aL.deallocate(); aR.deallocate(); bL.deallocate(); bR.deallocate() }
+    aL.initialize(repeating: 0, count: frames); aR.initialize(repeating: 0, count: frames)
+    bL.initialize(repeating: 0, count: frames); bR.initialize(repeating: 0, count: frames)
+
+    // (a) Limiter off → tanh soft-clip fallback, both paths, bit-exact.
+    harness.resetTransport(limiterEnabled: false)
+    _ = harness.renderRealtime(frames: frames, intoL: aL, intoR: aR)
+    harness.resetTransport(limiterEnabled: false)
+    _ = harness.renderOffline(frames: frames, intoL: bL, intoR: bR, concurrent: false)
+    var report = RenderParityHarness.compare(aL, aR, bL, bR, frames: frames)
+    assert(report.maxAbsDiff == 0.0,
+           "Limiter-off (tanh soft-clip) master stage agrees bit-exactly between " +
+           "realtime and offline (max diff \(report.maxAbsDiff))")
+
+    // (b) Metronome flag drives BOTH offline paths. Concurrent path first —
+    // it is the one exportAudio drives.
+    harness.resetTransport(metronomeEnabled: true)
+    _ = harness.renderOffline(frames: frames, intoL: aL, intoR: aR, concurrent: true)
+    harness.resetTransport(metronomeEnabled: false)
+    _ = harness.renderOffline(frames: frames, intoL: bL, intoR: bR, concurrent: true)
+    report = RenderParityHarness.compare(aL, aR, bL, bR, frames: frames)
+    let clickEnergyOn = report.rmsDiff
+    assert(clickEnergyOn > 1e-4,
+           "Metronome flag ON produces a click in the concurrent offline render " +
+           "(on/off rms diff \(clickEnergyOn))")
+    // And the serial offline path clicks too — same assertion, other path.
+    harness.resetTransport(metronomeEnabled: true)
+    _ = harness.renderOffline(frames: frames, intoL: aL, intoR: aR, concurrent: false)
+    harness.resetTransport(metronomeEnabled: false)
+    _ = harness.renderOffline(frames: frames, intoL: bL, intoR: bR, concurrent: false)
+    report = RenderParityHarness.compare(aL, aR, bL, bR, frames: frames)
+    assert(report.rmsDiff > 1e-4,
+           "Metronome flag ON produces a click in the serial offline render " +
+           "(on/off rms diff \(report.rmsDiff))")
+
+    // (c) Click + limiter active on both paths at once — still bit-exact.
+    harness.resetTransport(limiterEnabled: true, metronomeEnabled: true)
+    _ = harness.renderRealtime(frames: frames, intoL: aL, intoR: aR)
+    harness.resetTransport(limiterEnabled: true, metronomeEnabled: true)
+    _ = harness.renderOffline(frames: frames, intoL: bL, intoR: bR, concurrent: false)
+    report = RenderParityHarness.compare(aL, aR, bL, bR, frames: frames)
+    assert(report.maxAbsDiff == 0.0,
+           "Metronome + limiter active: realtime and offline still agree bit-exactly " +
+           "(max diff \(report.maxAbsDiff))")
+    // The click rides the POST-metronome master stage identically — the
+    // limiter envelope sees the same samples in both paths.
+    harness.resetTransport(limiterEnabled: true, metronomeEnabled: true)
+    _ = harness.renderOffline(frames: frames, intoL: bL, intoR: bR, concurrent: true)
+    report = RenderParityHarness.compare(aL, aR, bL, bR, frames: frames)
+    assert(report.maxAbsDiff < 1e-3,
+           "Concurrent offline with click + limiter matches the realtime pass within " +
+           "the fp-reorder bound (max diff \(report.maxAbsDiff))")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 76. Concurrent offline parity — serial vs concurrent over a long window
+//
+// Extends UAT 53's bound over a longer render and more voices via the
+// harness: the concurrent path's mixLock acquisition order reorders fp32
+// partial sums (~N·ε, ε ≈ 1.19e-7), so 1e-3 absolute stays the defended
+// bound; a scratch-slot collision or a dropped voice lands orders of
+// magnitude past it.
+// ─────────────────────────────────────────────────────────────────────────────
+print("\n── 76. Concurrent Offline Parity (long window) ─────────────────────")
+autoreleasepool {
+    let harness = RenderParityHarness(
+        project: RenderParityProject(soundingChannels: 16, velocity: 0.4))
+    let frames = harness.framesForRows(24)
+
+    let sL = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let sR = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let cL = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let cR = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    defer { sL.deallocate(); sR.deallocate(); cL.deallocate(); cR.deallocate() }
+    sL.initialize(repeating: 0, count: frames); sR.initialize(repeating: 0, count: frames)
+    cL.initialize(repeating: 0, count: frames); cR.initialize(repeating: 0, count: frames)
+
+    harness.resetTransport()
+    let wSerial = harness.renderOffline(frames: frames, intoL: sL, intoR: sR, concurrent: false)
+    harness.resetTransport()
+    let wConc = harness.renderOffline(frames: frames, intoL: cL, intoR: cR, concurrent: true)
+
+    assert(wSerial == frames && wConc == frames,
+           "Both offline paths rendered the full window (\(wSerial)/\(wConc) of \(frames))")
+    let serialPeak = RenderParityHarness.peak(sL, sR, frames: frames)
+    assert(serialPeak > 0.01, "Serial offline render is audible (peak \(serialPeak))")
+    let report = RenderParityHarness.compare(sL, sR, cL, cR, frames: frames)
+    print("   serial vs concurrent: max diff \(report.maxAbsDiff), rms \(report.rmsDiff)")
+    assert(report.maxAbsDiff < 1e-3,
+           "Concurrent offline matches serial offline over \(report.framesCompared) frames " +
+           "within the fp-reorder bound (max diff \(report.maxAbsDiff))")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 77. D-36 — bus-return ordering across the offline and live paths
+//
+// Wave 2 landed the wrapper-side fix: live bus returns are scaled by the
+// engine's master factor (masterVolume × 0.5) and tanh-clipped in the same
+// order the offline path uses. This section asserts what the shipped render
+// paths expose without CoreAudio:
+//   · OFFLINE: bus returns are summed into the channel sum BEFORE the
+//     master-volume scaling — proven by linearity: with the limiter
+//     enabled but never engaging (every sample peak stays under unity,
+//     so its gain stays exactly 1.0) the master stage is exactly linear,
+//     so the
+//     with/without-sends output delta must scale 1:1 with busVolumes and
+//     with masterVolume (× 0.5). The pre-D-36 live bug (bus return at
+//     unity, ignoring masterVolume) would break the masterVolume scaling.
+//   · LIVE (engine block): buses do NOT leak into the engine block's
+//     master output — the wrapper owns bus summing, so the realtime output
+//     is identical with sends configured or not. This pins the division of
+//     responsibility the D-36 note documents, so the harness's realtime
+//     baseline stays a valid parity partner for the offline path.
+// The residual live-vs-offline difference (offline clips the combined sum
+// once; live clips channel sum and bus returns separately) is documented in
+// docs/PLUGINS.md and is not assertable here — the wrapper is private and
+// CoreAudio-bound.
+// ─────────────────────────────────────────────────────────────────────────────
+print("\n── 77. D-36 Bus-Return Ordering (offline + live engine) ────────────")
+autoreleasepool {
+    // Low levels keep every sample peak under unity so the limiter never
+    // engages and the master stage stays exactly linear — the precondition
+    // the scaling assertions below rely on (asserted explicitly after the
+    // first render).
+    let harness = RenderParityHarness(
+        project: RenderParityProject(soundingChannels: 3, retriggerEveryRows: 8,
+                                     velocity: 0.2, sawAmplitude: 0.4))
+    let frames = harness.framesForRows(16)
+
+    func render(_ sinkL: UnsafeMutablePointer<Float>, _ sinkR: UnsafeMutablePointer<Float>,
+                busVolume: Float, masterVolume: Float, sends: Bool) {
+        harness.resetTransport(masterVolume: masterVolume, limiterEnabled: true)
+        harness.resetMixState()
+        if sends {
+            harness.resources.sendAmounts[0 * kAuxBusCount + 0] = 0.5
+            harness.resources.busVolumes[0] = busVolume
+        }
+        _ = harness.renderOffline(frames: frames, intoL: sinkL, intoR: sinkR, concurrent: false)
+    }
+
+    let aL = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let aR = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let bL = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let bR = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let cL = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let cR = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let dL = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let dR = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let eL = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let eR = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    defer {
+        aL.deallocate(); aR.deallocate(); bL.deallocate(); bR.deallocate()
+        cL.deallocate(); cR.deallocate(); dL.deallocate(); dR.deallocate()
+        eL.deallocate(); eR.deallocate()
+    }
+    for p in [aL, aR, bL, bR, cL, cR, dL, dR, eL, eR] {
+        p.initialize(repeating: 0, count: frames)
+    }
+
+    // A: sends on, bus volume 1.0, master 0.8. B: sends off — the delta
+    // A − B is exactly the bus return through the master stage.
+    render(aL, aR, busVolume: 1.0, masterVolume: 0.8, sends: true)
+    render(bL, bR, busVolume: 1.0, masterVolume: 0.8, sends: false)
+    let peakA = RenderParityHarness.peak(aL, aR, frames: frames)
+    assert(peakA < 0.9, "Linearity precondition holds: all peaks under unity (peak \(peakA))")
+
+    // C: bus volume halved → delta must halve.
+    render(cL, cR, busVolume: 0.5, masterVolume: 0.8, sends: true)
+    // D/E: master volume halved → delta must halve (bus return rides
+    // masterVolume × 0.5, the D-36 factor).
+    render(dL, dR, busVolume: 1.0, masterVolume: 0.4, sends: true)
+    render(eL, eR, busVolume: 1.0, masterVolume: 0.4, sends: false)
+
+    let deltaA = RenderParityHarness.compare(aL, aR, bL, bR, frames: frames)
+    let deltaC = RenderParityHarness.compare(cL, cR, bL, bR, frames: frames)
+    let deltaD = RenderParityHarness.compare(dL, dR, eL, eR, frames: frames)
+
+    assert(deltaA.maxAbsDiff > 1e-3,
+           "Bus return is audible in the offline master output (delta peak \(deltaA.maxAbsDiff))")
+    assert(abs(deltaC.maxAbsDiff - 0.5 * deltaA.maxAbsDiff) < 1e-5,
+           "Offline bus return scales 1:1 with busVolumes — summed pre-master-stage " +
+           "(got \(deltaC.maxAbsDiff), expected \(0.5 * deltaA.maxAbsDiff))")
+    assert(abs(deltaC.rmsDiff - 0.5 * deltaA.rmsDiff) < 1e-6,
+           "Offline bus-return rms scales 1:1 with busVolumes " +
+           "(got \(deltaC.rmsDiff), expected \(0.5 * deltaA.rmsDiff))")
+    assert(abs(deltaD.maxAbsDiff - 0.5 * deltaA.maxAbsDiff) < 1e-5,
+           "Offline bus return rides masterVolume × 0.5 — the D-36 master-stage factor " +
+           "(got \(deltaD.maxAbsDiff), expected \(0.5 * deltaA.maxAbsDiff))")
+    assert(abs(deltaD.rmsDiff - 0.5 * deltaA.rmsDiff) < 1e-6,
+           "Offline bus-return rms rides masterVolume × 0.5 " +
+           "(got \(deltaD.rmsDiff), expected \(0.5 * deltaA.rmsDiff))")
+
+    // Live engine block: bus content must NOT reach the master output —
+    // the wrapper owns bus summing. Sends configured or not, the engine
+    // block's output is identical.
+    let rtSendsL = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let rtSendsR = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let rtDryL = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    let rtDryR = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+    defer { rtSendsL.deallocate(); rtSendsR.deallocate(); rtDryL.deallocate(); rtDryR.deallocate() }
+    rtSendsL.initialize(repeating: 0, count: frames); rtSendsR.initialize(repeating: 0, count: frames)
+    rtDryL.initialize(repeating: 0, count: frames); rtDryR.initialize(repeating: 0, count: frames)
+
+    harness.resetTransport(masterVolume: 0.8, limiterEnabled: true)
+    harness.resetMixState()
+    harness.resources.sendAmounts[0 * kAuxBusCount + 0] = 0.5
+    _ = harness.renderRealtime(frames: frames, intoL: rtSendsL, intoR: rtSendsR)
+    harness.resetTransport(masterVolume: 0.8, limiterEnabled: true)
+    harness.resetMixState()
+    _ = harness.renderRealtime(frames: frames, intoL: rtDryL, intoR: rtDryR)
+    let liveDelta = RenderParityHarness.compare(rtSendsL, rtSendsR, rtDryL, rtDryR, frames: frames)
+    assert(liveDelta.maxAbsDiff == 0.0,
+           "Live engine block leaves bus returns to the wrapper — output identical with " +
+           "sends configured or not (max diff \(liveDelta.maxAbsDiff))")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3218,9 +4315,9 @@ if auv3Group.wait(timeout: .now() + 30) == .timedOut {
 // ─────────────────────────────────────────────────────────────────────────────
 print("\n========================================")
 if failed == 0 {
-    print("🎉 ALL \(passed) TESTS PASSED")
+    print("🎉 ALL \(passed) TESTS PASSED (\(skipped) skipped)")
 } else {
-    print("⚠️  \(passed) PASSED, \(failed) FAILED")
+    print("⚠️  \(passed) PASSED, \(failed) FAILED, \(skipped) skipped")
 }
 print("========================================")
 if failed > 0 { exit(1) }

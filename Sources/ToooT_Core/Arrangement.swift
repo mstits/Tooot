@@ -373,3 +373,227 @@ public final class Arrangement: @unchecked Sendable, Codable {
         return try? JSONDecoder().decode(Arrangement.self, from: data)
     }
 }
+
+// MARK: - ArrangementSnapshot
+
+/// Value snapshot of an `Arrangement` for the render path. `SongSnapshot`
+/// used to hold the live `Arrangement` class reference, so a MainActor
+/// mutation (`tracks.append`) raced the audio thread's per-row iteration over
+/// the same Array — an append that reallocates frees the buffer the render
+/// thread is walking (use-after-free). Publishing now copies the track array
+/// (Track/Clip/ClipMIDIEvent are all value types, so this is a deep value
+/// copy) and the render thread iterates the copy; later in-place mutations
+/// of the source arrangement copy-on-write into a fresh buffer instead of
+/// touching the published one.
+///
+/// D-57: the render path no longer walks `tracks` at tick time. The old
+/// snapshot queries (`audioClipsStarting` / `audioClipsEnding` / `midiEvents`)
+/// filtered a fresh `[Clip]` / `[ClipMIDIEvent]` array per channel at every
+/// row tick — heap allocation on the audio thread at row rate. Construction
+/// flattens the arrangement into per-channel, pre-sorted clip tables
+/// (`ChannelClips`) on the publishing thread; the render-side queries below
+/// are binary searches over those tables that return index RANGES, read back
+/// through the indexed accessors — a row tick allocates nothing. Solo/mute
+/// filtering happens once here; the snapshot was always built at publish
+/// time, so staleness of mute/solo state is unchanged.
+public struct ArrangementSnapshot: Sendable {
+
+    /// Precomputed clip tables for one tracker channel (`track.channelIndex`).
+    /// Every array is built once at publish time and never mutated after.
+    public struct ChannelClips: Sendable {
+        /// `.pattern` clips in track order (deliberately NOT re-sorted): the
+        /// old `activePatternRow` scanned `track.clips` in array order and
+        /// the first containing clip won, so overlapping pattern clips keep
+        /// exactly that precedence. Per-channel pattern counts are tiny and
+        /// the lookup allocates nothing either way.
+        var patternStart:  [Double] = []
+        var patternSpan:   [Double] = []
+        var patternSource: [Int32]  = []
+
+        /// `.audio` clips sorted by start beat.
+        var audioByStart: [Clip] = []
+        /// Start beats, parallel to `audioByStart` (the binary-search keys).
+        var audioStartBeats: [Double] = []
+        /// End beats of the channel's `.audio` clips, sorted ascending — the
+        /// end-window test is existence-only, so no clip payload rides along.
+        var audioEndBeats: [Double] = []
+
+        /// `.midi` events flattened across the channel's `.midi` clips,
+        /// sorted by absolute beat (`clip.start + beatOffset`).
+        var midiEventsByBeat: [ClipMIDIEvent] = []
+        /// Absolute beats, parallel to `midiEventsByBeat` (the search keys).
+        var midiBeats: [Double] = []
+    }
+
+    /// Per-channel tables indexed by `track.channelIndex`. Tracks outside
+    /// 0..<kMaxChannels are dropped — the render loop only ever queries that
+    /// range — and solo/mute-filtered tracks contribute nothing.
+    let channels: [ChannelClips]
+
+    /// Publish-time builder for one channel's tables. Entries carry their
+    /// gather order so the sorts below can be made stable by hand (Swift's
+    /// `sort` is not).
+    private struct ChannelBuilder {
+        var patterns: [(start: Double, span: Double, source: Int)] = []
+        var audio: [(start: Double, order: Int, clip: Clip)] = []
+        var midi: [(beat: Double, order: Int, event: ClipMIDIEvent)] = []
+    }
+
+    public init(_ arrangement: Arrangement) {
+        self.init(tracks: arrangement.tracks)
+    }
+
+    public init(tracks: [Track]) {
+        let anySolo = tracks.contains { $0.soloed }
+        var builders: [ChannelBuilder] = []
+        // Running sequence number across ALL channels: equal-beat MIDI events
+        // from different clips keep the exact relative order the old gather
+        // produced (tracks in order, clips in order, events in order).
+        var midiSeq = 0
+        for track in tracks {
+            if anySolo && !track.soloed { continue }
+            if track.muted { continue }
+            let ch = track.channelIndex
+            guard ch >= 0 && ch < kMaxChannels else { continue }
+            while builders.count <= ch { builders.append(ChannelBuilder()) }
+            for clip in track.clips where !clip.muted {
+                switch clip.kind {
+                case .pattern:
+                    builders[ch].patterns.append(
+                        (start: clip.start.value, span: clip.duration.value,
+                         source: max(0, clip.sourceIndex)))
+                case .audio:
+                    builders[ch].audio.append(
+                        (start: clip.start.value, order: builders[ch].audio.count, clip: clip))
+                case .midi:
+                    let clipStart = clip.start.value
+                    for ev in clip.midiEvents {
+                        builders[ch].midi.append(
+                            (beat: clipStart + ev.beatOffset, order: midiSeq, event: ev))
+                        midiSeq += 1
+                    }
+                }
+            }
+        }
+        var channels: [ChannelClips] = []
+        channels.reserveCapacity(builders.count)
+        for b in builders {
+            var c = ChannelClips()
+            for p in b.patterns {
+                c.patternStart.append(p.start)
+                c.patternSpan.append(p.span)
+                c.patternSource.append(Int32(clamping: p.source))
+            }
+            // Equal-start audio clips keep trigger order — the old gather
+            // appended them in track order and the last trigger into the
+            // channel's single voice won, so that precedence is preserved.
+            let audio = b.audio.sorted {
+                $0.start != $1.start ? $0.start < $1.start : $0.order < $1.order
+            }
+            c.audioByStart    = audio.map { $0.clip }
+            c.audioStartBeats = audio.map { $0.start }
+            c.audioEndBeats   = audio.map { $0.clip.endBeat.value }.sorted()
+            let midi = b.midi.sorted {
+                $0.beat != $1.beat ? $0.beat < $1.beat : $0.order < $1.order
+            }
+            c.midiEventsByBeat = midi.map { $0.event }
+            c.midiBeats        = midi.map { $0.beat }
+            channels.append(c)
+        }
+        self.channels = channels
+    }
+
+    // MARK: Render-path queries (allocation-free, D-57)
+
+    /// First index in `values` whose value is >= `bound`.
+    @inline(__always)
+    private static func lowerBound(_ values: [Double], _ bound: Double) -> Int {
+        var lo = 0
+        var hi = values.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if values[mid] < bound { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    /// Render-path helper: at the given playhead `beat`, returns the
+    /// (patternIndex, rowWithinPattern) tuple for the channel's active
+    /// pattern clip — or nil when no clip is active, in which case the engine
+    /// falls back to its order-list lookup. Same semantics as
+    /// `Arrangement.activePatternRow`: the scan walks the channel's pattern
+    /// table in track order, so the first containing clip still wins.
+    public func activePatternRow(forChannel ch: Int, atBeat beat: Double) -> (pattern: Int, row: Int)? {
+        guard ch >= 0 && ch < channels.count else { return nil }
+        let starts  = channels[ch].patternStart
+        let spans   = channels[ch].patternSpan
+        let sources = channels[ch].patternSource
+        for i in 0..<starts.count {
+            if beat >= starts[i] && beat < starts[i] + spans[i] {
+                let rowOffset = Int(((beat - starts[i]) * 4.0).rounded(.down)) % 64
+                return (pattern: Int(sources[i]), row: rowOffset)
+            }
+        }
+        return nil
+    }
+
+    /// Index range of the channel's `.audio` clips whose START beat falls in
+    /// the row window `[beat, beat + 1/rowsPerBeat)` — the one-shot voice
+    /// trigger window. Read the clips back with `audioClip(channel:at:)`.
+    /// Same window rule as `Arrangement.audioClipsStarting`.
+    public func audioClipStartRange(forChannel ch: Int, atBeat beat: Double) -> Range<Int> {
+        guard ch >= 0 && ch < channels.count else { return 0..<0 }
+        let rowSpan = 1.0 / Arrangement.rowsPerBeat
+        let starts = channels[ch].audioStartBeats
+        let lo = Self.lowerBound(starts, beat)
+        // `lowerBound` (first start >= bound) excludes the window's right edge,
+        // so a clip start exactly on a row boundary fires only in that row's
+        // window, not in the previous row's — matching `audioClipsStarting`.
+        let hi = Self.lowerBound(starts, beat + rowSpan)
+        return lo..<hi
+    }
+
+    /// The channel's `.audio` clip at `index` — an index inside a range
+    /// returned by `audioClipStartRange` (or any index into the channel's
+    /// start-sorted table).
+    public func audioClip(channel ch: Int, at index: Int) -> Clip {
+        channels[ch].audioByStart[index]
+    }
+
+    /// True when any of the channel's `.audio` clips ENDS inside the row
+    /// window `[beat, beat + 1/rowsPerBeat)` — the render path uses this to
+    /// silence the channel at clip end. Same window rule as
+    /// `Arrangement.audioClipsEnding`; existence-only over the sorted end
+    /// beats, so it never touches the clip payloads.
+    public func hasAudioClipEnding(forChannel ch: Int, atBeat beat: Double) -> Bool {
+        guard ch >= 0 && ch < channels.count else { return false }
+        let rowSpan = 1.0 / Arrangement.rowsPerBeat
+        let ends = channels[ch].audioEndBeats
+        let lo = Self.lowerBound(ends, beat)
+        return lo < ends.count && ends[lo] < beat + rowSpan
+    }
+
+    /// Index range of the channel's flattened `.midi` events whose absolute
+    /// beat (`clip.start + beatOffset`) falls in the row window
+    /// `[beat, beat + 1/rowsPerBeat)`. Read the events back with
+    /// `midiEvent(channel:at:)` in ascending beat order. Same window rule as
+    /// `Arrangement.midiEvents` (the clip-level span skip there was only a
+    /// gather optimization — the absolute-beat window is the actual filter).
+    public func midiEventRange(forChannel ch: Int, atBeat beat: Double) -> Range<Int> {
+        guard ch >= 0 && ch < channels.count else { return 0..<0 }
+        let rowSpan = 1.0 / Arrangement.rowsPerBeat
+        let beats = channels[ch].midiBeats
+        let lo = Self.lowerBound(beats, beat)
+        // `lowerBound` (first event beat >= bound) excludes the window's right
+        // edge, so an event exactly on a row boundary fires only in that row's
+        // window, not in the previous row's — matching `midiEvents`.
+        let hi = Self.lowerBound(beats, beat + rowSpan)
+        return lo..<hi
+    }
+
+    /// The channel's flattened `.midi` event at `index` — an index inside a
+    /// range returned by `midiEventRange`.
+    public func midiEvent(channel ch: Int, at index: Int) -> ClipMIDIEvent {
+        channels[ch].midiEventsByBeat[index]
+    }
+}

@@ -103,19 +103,66 @@ public final class CLAPPluginInstance: @unchecked Sendable {
     private let hostPtr: UnsafeMutablePointer<clap_host_t>
     private let hostStrings: [UnsafeMutablePointer<CChar>]     // strdup'd, freed on deinit
 
+    // D-81: per-path bundle refcounting. dlopen refcounts the dylib itself,
+    // but `tooot_clap_bundle_close` also calls `entry->deinit()` — CLAP's
+    // process-global entry hook — so a second instance's close ran deinit
+    // under the first. One bundle handle per path is opened here, shared by
+    // every instance of that plugin, and closed only by the last release.
+    // Instances are created on the load path (main thread) and freed on
+    // deinit; the lock serializes open/release so a concurrent open of the
+    // same path waits for the release's entry->deinit to complete first.
+    private static let bundleLock = NSLock()
+    private static var openBundles: [String: OpaquePointer] = [:]
+    private static var bundleRefCounts: [String: Int] = [:]
+
+    /// Retains (or opens) the shared bundle handle for `path`. Must be
+    /// balanced with `releaseBundle` exactly once per successful retain.
+    private static func retainBundle(path: String) -> OpaquePointer? {
+        bundleLock.lock()
+        defer { bundleLock.unlock() }
+        if let existing = openBundles[path] {
+            bundleRefCounts[path, default: 0] += 1
+            return existing
+        }
+        // Opening runs dlopen + entry->init; holding the lock across it
+        // keeps a racing release of the same path ordered after the init.
+        guard let bundle = tooot_clap_bundle_open(path) else { return nil }
+        openBundles[path] = bundle
+        bundleRefCounts[path] = 1
+        return bundle
+    }
+
+    /// Releases one retain of the shared bundle handle for `path`; the last
+    /// release closes it (entry->deinit + dlclose).
+    private static func releaseBundle(path: String) {
+        bundleLock.lock()
+        defer { bundleLock.unlock() }
+        guard let bundle = openBundles[path] else { return }
+        bundleRefCounts[path, default: 0] -= 1
+        if bundleRefCounts[path] ?? 0 <= 0 {
+            openBundles.removeValue(forKey: path)
+            bundleRefCounts.removeValue(forKey: path)
+            tooot_clap_bundle_close(bundle)
+        }
+    }
+
     /// Instantiates `info.pluginID` from its bundle. Initializes, activates, and
     /// starts processing. Returns nil if any step fails.
     public init?(info: CLAPPluginInfo, sampleRate: Double, maxFrames: UInt32) {
-        guard let bundle = tooot_clap_bundle_open(info.bundlePath),
-              let factoryPtr = tooot_clap_bundle_factory(bundle)
-        else { return nil }
+        guard let bundle = Self.retainBundle(path: info.bundlePath) else { return nil }
+        // Factory lookup failure must release the retain we just took,
+        // otherwise the shared handle would stay open forever.
+        guard let factoryPtr = tooot_clap_bundle_factory(bundle) else {
+            Self.releaseBundle(path: info.bundlePath)
+            return nil
+        }
 
         // Allocate + zero-init host struct, then fill.
         let host = UnsafeMutablePointer<clap_host_t>.allocate(capacity: 1)
         host.initialize(to: clap_host_t())
 
         let nameC    = strdup("PROJECT ToooT")!
-        let vendorC  = strdup("Apple Core Audio / Pro Apps Division")!
+        let vendorC  = strdup("mstits")!
         let urlC     = strdup("https://github.com/mstits/Tooot")!
         let versionC = strdup("1.0")!
         let strings: [UnsafeMutablePointer<CChar>] = [nameC, vendorC, urlC, versionC]
@@ -136,29 +183,37 @@ public final class CLAPPluginInstance: @unchecked Sendable {
         // Create + init + activate.
         let factory = factoryPtr.pointee
         guard let create = factory.create_plugin else {
-            Self.cleanup(host: host, strings: strings, bundle: bundle)
+            Self.cleanup(host: host, strings: strings, bundlePath: info.bundlePath)
             return nil
         }
         let plugin: UnsafePointer<clap_plugin_t>? = info.pluginID.withCString { idC in
             create(factoryPtr, host, idC)
         }
         guard let plugin else {
-            Self.cleanup(host: host, strings: strings, bundle: bundle)
+            Self.cleanup(host: host, strings: strings, bundlePath: info.bundlePath)
             return nil
         }
 
         if let initFn = plugin.pointee.`init`, !initFn(plugin) {
             plugin.pointee.destroy?(plugin)
-            Self.cleanup(host: host, strings: strings, bundle: bundle)
+            Self.cleanup(host: host, strings: strings, bundlePath: info.bundlePath)
             return nil
         }
         if let activate = plugin.pointee.activate,
            !activate(plugin, sampleRate, 1, maxFrames) {
             plugin.pointee.destroy?(plugin)
-            Self.cleanup(host: host, strings: strings, bundle: bundle)
+            Self.cleanup(host: host, strings: strings, bundlePath: info.bundlePath)
             return nil
         }
-        _ = plugin.pointee.start_processing?(plugin)
+        // D-81: start_processing's return is checked, not assumed — a plugin
+        // that refuses to start must not be hosted as an active instance.
+        if let start = plugin.pointee.start_processing, !start(plugin) {
+            fputs("CLAPHost: \(info.name) start_processing failed — load aborted\n", stderr)
+            plugin.pointee.deactivate?(plugin)
+            plugin.pointee.destroy?(plugin)
+            Self.cleanup(host: host, strings: strings, bundlePath: info.bundlePath)
+            return nil
+        }
 
         self.bundle      = bundle
         self.plugin      = plugin
@@ -174,15 +229,18 @@ public final class CLAPPluginInstance: @unchecked Sendable {
             plugin.pointee.deactivate?(plugin)
         }
         plugin.pointee.destroy?(plugin)
-        tooot_clap_bundle_close(bundle)
+        // D-81: release (not close) — the bundle stays open while any other
+        // instance of the same plugin lives, and only the last release runs
+        // entry->deinit + dlclose.
+        Self.releaseBundle(path: info.bundlePath)
         hostStrings.forEach { free($0) }
         hostPtr.deallocate()
     }
 
     private static func cleanup(host: UnsafeMutablePointer<clap_host_t>,
                                 strings: [UnsafeMutablePointer<CChar>],
-                                bundle: OpaquePointer?) {
-        tooot_clap_bundle_close(bundle)
+                                bundlePath: String) {
+        releaseBundle(path: bundlePath)
         strings.forEach { free($0) }
         host.deallocate()
     }

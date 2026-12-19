@@ -1,7 +1,7 @@
 
 # ToooT — Open-source macOS DAW
 
-**ToooT** is a high-performance Digital Audio Workstation for **macOS 15+** on **Apple Silicon**. Built entirely in **Swift 6** with strict concurrency, it pairs three composition paradigms — classic tracker grid, linear arrangement, Ableton-style session grid — against a zero-allocation audio engine, AUv3 / CLAP / VST3 plugin hosting, mastering-grade metering, and a procedural composition shell.
+**ToooT** is a high-performance Digital Audio Workstation for **macOS 15+** on **Apple Silicon**. Built entirely in **Swift 6** with strict concurrency, it pairs the classic tracker grid and a linear arrangement with session-grid launch semantics against a zero-allocation audio engine, AUv3 / CLAP / VST3 plugin hosting, mastering-grade metering, and a procedural composition shell.
 
 <img width="2485" height="1219" alt="hero" src="https://github.com/user-attachments/assets/80427647-3422-4508-8ef8-7a42d9aa3eb4" />
 
@@ -18,15 +18,15 @@ Project ToooT isn't just a traditional sequencer; it's a modern workstation desi
 ### Audio engine
 - **Zero-allocation render thread**: `ToooT_Core` runs on a strictly C-pointer-backed render loop. No Swift arrays, dictionaries, or object allocations happen on the audio thread.
 - **Vectorized DSP**: every math operation routes through `vDSP` / Accelerate — Hermite resampling, volume ramping (`vDSP_vrampmul`), summing — easily supporting 256+ concurrent channels.
-- **Multi-core offline render**: `renderOfflineConcurrent` parallelizes voice processing across cores with a per-voice scratch pool. Drives `exportAudio` bounces. Bit-exact-modulo-fp-reorder parity with the serial path verified by UAT 53 (max diff ≤ 1e-7).
-- **Plugin delay compensation**: sample-accurate per-channel delay so tracks stay phase-aligned through heavy AUv3 chains.
+- **Multi-core offline render**: `renderOfflineConcurrent` parallelizes voice processing across cores with a per-voice scratch pool. Drives `exportAudio` bounces. Parity with the serial path is asserted within the fp32 sum-reorder bound — UAT 53 requires max abs diff < 1e-3.
+- **Plugin delay compensation**: per-channel delay machinery for AUv3 chains. Plugin latency is published for wired slots only — per-channel effect inserts are still bypassed until the render-path insert hook lands, and offline exports are not latency-compensated (see `docs/KNOWN-ISSUES.md`).
 - **Variable sample rate**: 44.1 / 48 / 88.2 / 96 / 192 kHz threaded end-to-end through the render block, voices, metering, and export.
 
 ### Three composition paradigms
 
-- **Tracker grid** — classic ProTracker / FastTracker / Impulse Tracker workflow. 120 Hz Metal-rendered pattern view with GPU instancing for thousands of scrolling cells.
-- **Linear arrangement** — Pro Tools / Logic / Reaper paradigm. Drag pattern clips onto a horizontal timeline; the engine reads from clips when an arrangement is loaded, falling back to pattern-grid playback otherwise.
-- **Session grid** — Ableton-style clip-launch grid for live performance + sketching.
+- **Tracker grid** — classic ProTracker / FastTracker workflow. 120 Hz Metal-rendered pattern view with GPU instancing for thousands of scrolling cells.
+- **Linear arrangement** — Pro Tools / Logic / Reaper paradigm. The engine reads from clips when an arrangement is loaded, falling back to pattern-grid playback otherwise; pattern, audio and MIDI clips all drive the render path. The drag-to-edit timeline surface is not yet wired into the workbench — today arrangements enter through the Generate MIDI tool (`docs/KNOWN-ISSUES.md`).
+- **Session grid** — Ableton-style clip-launch engine semantics (quantized launch, live-cell override of arrangement + order list) ship in the render path; the clip-launch grid UI is not yet surfaced in the workbench (`docs/KNOWN-ISSUES.md`).
 
 ### Automation
 - **Render-path engine automation** — atomic `AutomationSnapshot` swap on the audio thread, evaluated at every row boundary. Targets: `master.volume`, `tempo.bpm`, per-channel volume / pan / send, per-bus volume.
@@ -55,7 +55,7 @@ Project ToooT isn't just a traditional sequencer; it's a modern workstation desi
 - **DAW-Project export** — File ▸ Export DAW-Project. Bitwig-led MIT XML format. Tracks, pattern/audio/MIDI clips, fades, gains, MIDI notes (paired note-on/off → note-with-duration). Cubase / Studio One / Bitwig read it back.
 
 ### Collaboration foundation
-- **`Network.framework` P2P** — `NWBrowser` Bonjour discovery on `_tooot._tcp.local.`, `NWListener` for structural sync, UDP multicast for fixed-size 36-byte `ParamPacket` parameter drags. LAN one-way ≈ 1–5 ms. Automerge document layer is a documented seam (vendor `automerge-swift` to enable structural CRDT sync).
+- **`Network.framework` P2P** — `NWBrowser` Bonjour discovery on `_tooot._tcp.local.`, `NWListener` for structural sync, UDP multicast for fixed-size 36-byte `ParamPacket` parameter drags. Automerge document layer is a documented seam (vendor `automerge-swift` to enable structural CRDT sync).
 
 ### Help & onboarding
 - **Help tab** — 17 sections covering Getting Started, Keyboard Shortcuts, File Formats, Arrangement, Session, Takes & Comping, Mastering, Automation, Modulation, AUv3, Stem Separator, MIDI Generator, Masking Analyzer, DAW-Project Export, Collab, Troubleshooting, Resources. Sidebar nav + live search; markdown rendering.
@@ -86,8 +86,8 @@ SwiftUI panel for procedural composition without the JIT shell:
 - **Top-down spatial editor** — SwiftUI Canvas view: listener at center, draggable channel dots around them. Angle = panning, distance = attenuation, dot size = volume. Distance rings at 1 m / 2 m / 4 m / 8 m, cardinal cross + Front/Back/L/R labels. Hover any channel for live position + volume readout.
 
 ### Plugin hosting
-- **AUv3** — per-channel insert chains (4 inserts + 1 instrument) plus per-bus insert chains on every aux bus, plus a master insert slot for the linear-phase EQ.
-- **CLAP** — BSD-3-licensed; full discovery, load, real-time process. u-he / FabFilter / Surge XT verified.
+- **AUv3** — instrument slots (1 per channel) plus per-bus insert chains (4 slots per aux bus) and a master insert slot for the linear-phase EQ. Per-channel effect inserts load and are surfaced in the DSP Rack, but stay bypassed until the render-path per-channel insert hook lands (loaded ≠ audible — the rack badges them).
+- **CLAP** — BSD-3-licensed; full discovery, load, real-time process.
 - **VST3** — direct Objective-C++ bridge against the Steinberg SDK. No JUCE.
 - **Plugin scan deferred off cold-launch path** — `AUv3HostManager.discoverPluginsAsync()` runs on a detached utility Task; main thread isn't blocked while `AVAudioUnitComponentManager` enumerates.
 
@@ -102,13 +102,13 @@ SwiftUI panel for procedural composition without the JIT shell:
 
 ### Format compatibility
 - **Lossless `.mad`** — native chunk-based file format. Preserves DSP state, AUv3 / VST3 plugin state, scenes, arrangements, session grids, automation, markers, time signatures, take lanes.
-- **Retro tracker support** — `.mod`, `.xm`, `.it`, `.s3m` load + play.
+- **Retro tracker support** — `.mod` and `.xm` load + play. `.it` / `.s3m` import is refused with a clear not-supported status until real parsers exist.
 - **Universal drag-and-drop** — drop a sample or project file anywhere in the workbench.
 - **Video sync** — load `.mp4` / `.mov` to follow your composition; `VideoSyncModel` corrects drift > 1 frame.
 - **Quick Look + Spotlight primitives** — `MADMetadataReader` + `MADThumbnail` ship pure-Foundation extractors ready to drop into a Quick Look `.appex` or Spotlight `.mdimporter`. Recipes in [docs/MAD_QUICKLOOK_SPOTLIGHT.md](docs/MAD_QUICKLOOK_SPOTLIGHT.md).
 
 ### macOS native integration
-- **AppIntents (Shortcuts.app)** — Open Project / Open Last Autosave / New Project intents discoverable from Spotlight and the Shortcuts gallery.
+- **AppIntents (Shortcuts.app)** — Open Project / Open Last Autosave / New Project intents (discoverable from Spotlight and the Shortcuts gallery only when built via Xcode — see the AppIntents note under Building and Running).
 - **Auto-save + crash recovery** — 60 s autosave cadence, rolling 10-file per-title window. On launch, recent autosaves surface in a recovery sheet for one-click restore.
 - **Document type registration** — Finder double-click on `.mad` opens ToooT (UTI declared in `Info.plist`).
 - **Keyboard shortcuts** — preset modes (ToooT / Pro Tools / Logic), customizable bindings, persisted via `UserDefaults`.
@@ -320,7 +320,7 @@ graph LR;
 ## Building and Running
 
 **Requirements:**
-- Xcode 16.0+ (macOS 15+)
+- Xcode 16.0+ (macOS 15+). Full Xcode is required, not just Command Line Tools: CLT ships the macOS SDK, but it does not provide the SwiftUI macro plugin binaries (external macro implementations such as `SwiftUIMacros.StateMacro`), so building the `ToooT_UI` tier under CLT alone fails with `external macro implementation type 'SwiftUIMacros.StateMacro' could not be found`.
 - Apple Silicon (M-series processor recommended)
 
 ```bash
@@ -328,31 +328,44 @@ graph LR;
 git clone https://github.com/mstits/Tooot.git
 cd Tooot
 
-# Build via Swift Package Manager
+# Build via Swift Package Manager. Use `swift build -c release` for the
+# shippable build. If your environment cannot use the SwiftPM sandbox
+# (e.g. restricted CI containers), add --disable-sandbox to both the
+# build and bundle.sh (via DISABLE_SANDBOX=1) so the flags match.
 swift build
 
-# Package the application bundle
+# Package the application bundle. Run this after a successful build —
+# bundle.sh resolves the binary via `swift build --show-bin-path` for the
+# chosen configuration and fails with a clear message if it is missing.
+# Pass DEBUG=1 to bundle the debug binary; DISABLE_SANDBOX=1 forwards
+# --disable-sandbox to the (re)build.
 ./bundle.sh
 
 # Run the app
 open ToooT.app
 ```
 
+**AppIntents note:** (separate from the macro-plugin requirement above) Shortcuts.app / Spotlight discovery of the shipped AppIntents (Open Project / Open Last Autosave / New Project) requires the AppIntents metadata extraction step that only runs as part of an Xcode build. A plain `swift build` never extracts that metadata, so the intents exist in code but are not discoverable from Shortcuts or Spotlight until the app is built and packaged with Xcode.
+
 ---
 
 ## Testing
 
-The repository includes a 299-assertion User Acceptance Testing (UAT) suite covering the audio engine, mastering chain (including linear-phase EQ activation + metronome trigger on the offline path), plugin hosting, mixer routing, MIDI 2.0 / MPE dispatch, automation evaluator (engine + plugin params + tempo + markers), modulation DAG (LFO writes), arrangement engine consumption (pattern + audio + MIDI clip dispatch), session-live cell consumption, take comp regions (bank cache → region-start trigger), masking analyzer (synthetic 500 Hz mask detection), DAW-Project XML round-trip, `CollabSession.ParamPacket` wire format, `RTVoiceScheduler` parallel dispatch, snapshot lifecycle (concurrent stress + leak verification), and a multi-second A/B comparison against `openmpt123` for tracker-format fidelity. Concurrent / serial render parity is asserted bit-exact-modulo-fp-reorder.
+The repository includes a User Acceptance Testing (UAT) suite covering the audio engine, mastering chain (including linear-phase EQ activation + metronome trigger on the offline path), plugin hosting, mixer routing, MIDI 2.0 / MPE dispatch, automation evaluator (engine + plugin params + tempo + markers), modulation DAG (LFO writes), arrangement engine consumption (pattern + audio + MIDI clip dispatch), session-live cell consumption, take comp regions (bank cache → region-start trigger), masking analyzer (synthetic 500 Hz mask detection), DAW-Project XML round-trip, `CollabSession.ParamPacket` wire format, `RTVoiceScheduler` parallel dispatch, snapshot lifecycle (concurrent stress + leak verification), and a multi-second A/B comparison against `openmpt123` for tracker-format fidelity. Concurrent / serial render parity is asserted within a 1e-3 max-abs-diff bound (fp32 sum-order reordering).
+
+The CI gate (pass floor + zero failures) is defined in `.github/workflows/ci.yml` — that file is the source of truth for the assertion count, so it stays in sync with the suite. Environmental sections that can skip (opt-in openmpt A/B, VST3-SDK branch, AUv3 discovery on a cold cache, Metal-only GPU_DSP, system-plugin hosting) are reported as skipped, not silently dropped and never counted as passes.
 
 ```bash
-swift build && .build/arm64-apple-macosx/debug/UATRunner
+swift build
+"$(swift build --show-bin-path)"/UATRunner
 ```
 
 A separate fuzz runner feeds random bytes at the parsers (`MADParser`, MIDI UMP, `FormatTranspiler`) and a stress runner exercises the engine under sustained load:
 
 ```bash
-.build/arm64-apple-macosx/debug/FuzzRunner
-.build/arm64-apple-macosx/debug/StressRunner
+BIN="$(swift build --show-bin-path)"
+"$BIN"/FuzzRunner
+"$BIN"/StressRunner
 ```
 
 ---
@@ -367,6 +380,7 @@ Deeper reading in `docs/`:
 - [MAD_FORMAT.md](docs/MAD_FORMAT.md) — `.mad` file layout, instrument header, plugin-state trailer, round-trip guarantees.
 - [MAD_QUICKLOOK_SPOTLIGHT.md](docs/MAD_QUICKLOOK_SPOTLIGHT.md) — recipes for wrapping the Quick Look `.appex` and Spotlight `.mdimporter` extensions in Xcode.
 - [JIT_SHELL.md](docs/JIT_SHELL.md) — ToooTShell command reference and macro system.
+- [KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md) — known deferred issues, one line each with the reason.
 - [PLUGINS.md](docs/PLUGINS.md) — AUv3 hosting contract, bundled effects, VST3 status and enablement steps.
 
 For release-by-release changes, see [CHANGELOG.md](CHANGELOG.md).

@@ -71,16 +71,23 @@ public enum MADMetadataReader {
             .replacingOccurrences(of: "\0", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Header layout (matches MADParser.parseMAD):
+        // Header layout (matches MADParser.parseMADDocument):
         //   sig(4) + title(32) + reserved(239) + (3) + (8) + (3) + (3) = 292
-        // then numPat[292] / numChn[293] / _[294] / numInst[295]
+        // then numPat[292] / numChn[293] / formatVersion[294] / numInst[295],
+        // where the version byte is 0 in every legacy file and 2 in files
+        // written by the current MADWriter (1 is unused — reserved for the
+        // abandoned first versioning attempt).
         let metaOffset = 4 + 32 + 239 + 3 + 8 + 3 + 3
         let numPat   = data.count > metaOffset     ? Int(data[metaOffset])     : 0
         let numChn   = data.count > metaOffset + 1 ? Int(data[metaOffset + 1]) : 0
         let numInst  = data.count > metaOffset + 3 ? Int(data[metaOffset + 3]) : 0
 
-        // Instrument headers begin after the order list (1000 bytes).
-        // Each instrument header is 232 bytes; first 32 bytes are the ASCII name.
+        // Pattern data starts at 1296: past the header fields sit the
+        // order-list count (byte 296 low, byte 290 high — version 2; both
+        // zero in legacy files) and the 999-byte order list (297..1295), so
+        // metaOffset + 5 + 999 = 1296 (0x510) — the first pattern byte, not an
+        // even 1000-byte order list. Instrument headers follow the pattern
+        // block; each is 232 bytes and the first 32 are the ASCII name.
         let instStart = metaOffset + 5 + 999
         let patternBytes = numPat * 64 * numChn * 5
         let instSectionStart = instStart + patternBytes

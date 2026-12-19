@@ -71,17 +71,30 @@ final class MADPersistenceTests: XCTestCase {
 
     @MainActor
     func testLegacyMODIntegration() async throws {
-        let modURL = URL(fileURLWithPath: "/Users/stits/Documents/PlayerPRO-master/Examples/Carbon Example/small MOD Music.mod")
-        guard FileManager.default.fileExists(atPath: modURL.path) else {
-            print("⚠️ Skipping legacy integration test: example MOD not found")
-            return
-        }
+        // Generated at runtime — no dependence on files under a user's home dir.
+        let modURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tooot_legacy_fixture.mod")
+        try MODFixture.write(to: modURL, patterns: 3, noteEveryRow: true)
+        defer { try? FileManager.default.removeItem(at: modURL) }
 
-        // 1. Load via MADParser (should return nil)
+        // 1. Load via MADParser — M.K.-marked files route to parseMOD, which
+        //    returns a non-nil result (same path UATRunner section 20 asserts).
         let parser = MADParser(sourceURL: modURL)
         let bank = UnifiedSampleBank(capacity: 1024 * 1024 * 16)
         let madResult = try parser.parse(sampleBank: bank)
-        XCTAssertNil(madResult, "MADParser should return nil for legacy MOD")
+        XCTAssertNotNil(madResult, "MADParser should parse a legacy M.K. MOD")
+        let (modEvents, modInsts, _) = try XCTUnwrap(madResult, "parse() must return a tuple for a valid MOD")
+        defer { modEvents.deallocate() }
+
+        // Fixture stamps period 214 / instrument 1 into every cell of every
+        // pattern: row 0, ch 0 must decode as noteOn at the Amiga PAL rate.
+        let event0 = modEvents[0 * kMaxChannels + 0]
+        XCTAssertEqual(event0.type, .noteOn, "MOD row 0 ch 0 should be noteOn")
+        XCTAssertEqual(event0.instrument, 1, "MOD row 0 ch 0 should carry instrument 1")
+        XCTAssertEqual(event0.value1, Float(3_546_895.0 / 214), accuracy: 10.0,
+                       "Period 214 should map to the Amiga PAL rate (~16574 Hz)")
+        XCTAssertEqual(modInsts[1]?.regionCount, 1, "Instrument 1 should have one parsed sample region")
+        XCTAssertEqual(modInsts[1]?.regions.0.length, 64, "Fixture sample is 64 bytes (32 words)")
 
         // 2. Load via Transpiler (Integration check)
         let transpiler = FormatTranspiler(sourceURL: modURL)

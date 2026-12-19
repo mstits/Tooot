@@ -36,10 +36,14 @@ ToooT ${VERSION}
 
 Installation:
   1. Drag ToooT.app to the Applications folder.
-  2. On first launch, right-click → Open (Gatekeeper needs authorization
-     until we ship notarized builds).
+  2. On first launch, Gatekeeper blocks the (unsigned) app. Open
+     System Settings → Privacy & Security and click "Open Anyway"
+     next to the ToooT message, then confirm Open. (The old
+     right-click → Open trick no longer works on macOS 15+.)
+     Notarizing the build before distribution is the real fix —
+     then Gatekeeper lets it launch with no extra steps.
 
-Requires macOS 14 or later.
+Requires macOS 15 or later.
 Source + documentation: https://github.com/mstits/Tooot
 EOF
 

@@ -243,7 +243,7 @@ extension HelpSection {
             .paragraph("ToooT is a native macOS DAW built on Swift 6 + CoreAudio. It is **MIT-licensed**, **AUv3-hosting**, and combines the **tracker** paradigm (pattern grid, channel events) with a **linear arrangement** (clips on tracks) and a **session view** (Ableton-style clip launcher)."),
             .heading("First five minutes"),
             .bullets([
-                "Press **⌘N** for a new project, or **⌘O** to open an existing `.mad`, `.mod`, `.xm`, `.it`, or `.s3m`.",
+                "Press **⌘N** for a new project, or **⌘O** to open an existing `.mad`, `.mod`, or `.xm`.",
                 "**Space** plays/pauses; **⌘.** stops and panics every voice.",
                 "Click any tab in the toolbar to switch surfaces — Sequencer, Mastering, DSP Rack, Spatial 3D, etc.",
                 "**⌘K** opens the command palette — every action in the app, fuzzy-find by name."
@@ -267,7 +267,7 @@ extension HelpSection {
             .heading("File"),
             .keyTable([
                 .init("⌘N", "New tracker document"),
-                .init("⌘O", "Open `.mad` / `.mod` / `.xm` / `.it` / `.s3m`"),
+                .init("⌘O", "Open `.mad` / `.mod` / `.xm`"),
                 .init("⌘E", "Export master WAV"),
                 .init("⌘⇧E", "Export stems (per-channel WAVs)"),
             ]),
@@ -296,7 +296,8 @@ extension HelpSection {
             .heading("Project files"),
             .bullets([
                 "`.mad` — ToooT-native format (MADK / MADG / Tooo signatures). Round-trips losslessly.",
-                "`.mod` / `.xm` / `.it` / `.s3m` — classic tracker formats. Read-only for now; export back to `.mad` to round-trip.",
+                "`.mod` / `.xm` — classic tracker formats. Read-only for now; export back to `.mad` to round-trip.",
+                "`.it` / `.s3m` — **not supported yet**. Import refuses them with a clear status instead of parsing garbage.",
             ]),
             .heading("Audio import / export"),
             .bullets([
@@ -326,7 +327,7 @@ extension HelpSection {
                 "**`.midi`** — carries an embedded `[ClipMIDIEvent]` list. Note-on/off events dispatch through the same voice trigger machinery.",
             ]),
             .heading("Editing"),
-            .paragraph("Drag a clip to move it; drag its right edge to resize. The render path consults `Arrangement.activePatternRow / audioClipsStarting / midiEvents` per row tick — no clip = falls back to the order-list."),
+            .paragraph("The render path consults `Arrangement.activePatternRow / audioClipsStarting / midiEvents` per row tick — no clip = falls back to the order-list. Note: the timeline editing surface (drag to move, drag the right edge to resize) is not yet wired into the workbench — today arrangements enter through the Tools ▸ Generate MIDI clip path. See `docs/KNOWN-ISSUES.md`."),
         ]
     )
 
@@ -342,6 +343,8 @@ extension HelpSection {
             .paragraph("Launches snap to the boundary you pick from the toolbar (Now / 1/8 / 1/4 / 1/2 / 1 Bar / 2 Bar / 4 Bar). The engine promotes pending → live at the next boundary; the cell turns yellow (pending) then green (live)."),
             .heading("Priority chain"),
             .paragraph("When the playhead is in a row the engine resolves dispatch in this order: **session live cell** → **arrangement clip override** → **order-list pattern**. Same rule as Ableton."),
+            .heading("Status"),
+            .paragraph("The engine side ships (live cells, quantized launch, the priority chain above). The clip-launch grid itself is not yet wired into the workbench tabs — there is no cell to click today. See `docs/KNOWN-ISSUES.md`."),
         ]
     )
 
@@ -549,7 +552,7 @@ python -m coremltools.converters.unified \\
                 "Pick a different output device in macOS sound preferences if your default is muted.",
             ]),
             .heading("Plugin scan hangs"),
-            .paragraph("Cold `AVAudioUnitComponentManager` cache can take 1–3 minutes the first time. ToooT runs scan in the background — the plugin list populates progressively."),
+            .paragraph("A cold `AVAudioUnitComponentManager` cache can take noticeably longer the first time. ToooT runs the scan in the background off the cold-launch path — the plugin list populates progressively."),
             .heading("Crashed during a session"),
             .paragraph("On next launch, ToooT scans for autosaves newer than 24 hours and presents a recovery prompt. Cadence is 60 s of wall-clock time; rolling window of 10 saves per project."),
             .heading("Imported file doesn't load"),

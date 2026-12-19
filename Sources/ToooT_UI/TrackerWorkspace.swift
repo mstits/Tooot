@@ -1,6 +1,6 @@
 /*
  *  PROJECT ToooT (ToooT_UI)
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
  */
 
 import SwiftUI
@@ -21,6 +21,14 @@ public struct TrackerWorkspace: View {
     
     @State private var isSidebarExpanded: Bool = true
     @State private var isDropHovering: Bool = false
+    /// Full-window work surface shown in place of the tab content while
+    /// non-nil. `WorkbenchTab` (PlaybackState.swift, outside this file's edit
+    /// scope) has no session/arrangement cases, so these two shipped views
+    /// surface as workspace-local toggles instead of enum tabs; tapping the
+    /// active toggle again returns to the tab row. Session-grid state lives in
+    /// `state.sessionGrid`, so launches queued here keep advancing through
+    /// Timeline's sync loop after the surface is dismissed.
+    @State private var workSurface: WorkSurface? = nil
 
     public init(state: PlaybackState, host: AudioHost? = nil, timeline: Timeline? = nil) {
         self.state = state
@@ -40,7 +48,7 @@ public struct TrackerWorkspace: View {
             
             VStack(spacing: 0) {
                 topToolbar
-                mainWorkspaceView.frame(maxWidth: .infinity, maxHeight: .infinity)
+                workSurfaceView.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .background(StudioTheme.background)
@@ -52,14 +60,19 @@ public struct TrackerWorkspace: View {
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: isSidebarExpanded)
         .onDrop(of: [.fileURL], isTargeted: $isDropHovering) { providers in
             guard let provider = providers.first else { return false }
+            // D-90: route to THIS window — payload in userInfo ("url"),
+            // `object` = this window's AudioHost.instanceID. Resolved before
+            // the escaping load completes so only the Sendable UUID is
+            // captured.
+            let target = host?.instanceID
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
                 guard let url = url else { return }
                 let ext = url.pathExtension.lowercased()
                 DispatchQueue.main.async {
                     if ["mod", "mad", "xm", "it", "s3m"].contains(ext) {
-                        NotificationCenter.default.post(name: NSNotification.Name("LoadModFileURL"), object: url)
+                        NotificationCenter.default.post(name: NSNotification.Name("LoadModFileURL"), object: target, userInfo: ["url": url])
                     } else if ["wav", "aiff", "aif", "mp3", "flac"].contains(ext) {
-                        NotificationCenter.default.post(name: NSNotification.Name("LoadInstrumentFile"), object: url)
+                        NotificationCenter.default.post(name: NSNotification.Name("LoadInstrumentFile"), object: target, userInfo: ["url": url])
                     }
                 }
             }
@@ -87,26 +100,20 @@ public struct TrackerWorkspace: View {
                         UTType(filenameExtension: "s3m")!
                     ]
                     p.title = "Open Tracker File"
-                    if p.runModal() == .OK, let u = p.url { NotificationCenter.default.post(name: NSNotification.Name("LoadModFileURL"), object: u) } 
+                    // D-90: load into THIS window only (payload in userInfo).
+                    if p.runModal() == .OK, let u = p.url { NotificationCenter.default.post(name: NSNotification.Name("LoadModFileURL"), object: host?.instanceID, userInfo: ["url": u]) }
                 }) {                    Image(systemName: "folder.badge.plus").font(.system(size: 14)).foregroundColor(.gray)
                 }.buttonStyle(.plain)
-                Button(action: { 
-                    let p = NSSavePanel(); p.allowedContentTypes = [UTType(exportedAs: "com.apple.mad")]; p.nameFieldStringValue = state.songTitle
-                    if p.runModal() == .OK, let u = p.url { 
-                        let states = host?.getPluginStates() ?? [:]
-                        Task { @MainActor in 
-                            let writer = MADWriter()
-                            let count = kMaxChannels * 64 * 100
-                            try? writer.write(events: state.sequencerData.events, eventCount: count, instruments: state.instruments, orderList: state.orderList, songLength: state.songLength, sampleBank: timeline?.audioEngine?.sampleBank, songTitle: state.songTitle, pluginStates: states, to: u)
-                        }
-                    }
-                }) {
+                // File ▸ Save and this button share Timeline.saveDocument()
+                // (NSSavePanel + MADWriter + plugin states) so both flows stay
+                // in sync — including the document-URL round-trip it does.
+                Button(action: { timeline?.saveDocument() }) {
                     Image(systemName: "tray.and.arrow.down.fill").font(.system(size: 14)).foregroundColor(.gray)
                 }.buttonStyle(.plain)
             }.padding(.leading, 10)
             
             Divider().frame(height: 16).padding(.horizontal, 12)
-            TransportView(state: state, timeline: timeline)
+            TransportView(state: state, timeline: timeline, host: host)
             Spacer()
             
             HStack(spacing: 4) {
@@ -121,6 +128,8 @@ public struct TrackerWorkspace: View {
                 ViewModeButton(mode: .neural, current: $state.activeTab, icon: "brain.head.profile")
                 ViewModeButton(mode: .takes, current: $state.activeTab, icon: "rectangle.stack")
                 ViewModeButton(mode: .help, current: $state.activeTab, icon: "questionmark.circle")
+                SurfaceButton(surface: .arrangement, active: $workSurface, icon: "rectangle.stack.badge.play", label: "Arrangement")
+                SurfaceButton(surface: .session, active: $workSurface, icon: "square.grid.2x2.fill", label: "Session Grid")
             }
             .padding(4).background(Color.black.opacity(0.3)).cornerRadius(8)
             
@@ -133,17 +142,32 @@ public struct TrackerWorkspace: View {
         .padding(.horizontal, 12).frame(height: 44).background(StudioTheme.surface).overlay(Rectangle().frame(height: 1).foregroundColor(Color.white.opacity(0.05)), alignment: .bottom)
     }
 
+    /// The active work surface: a session/arrangement toggle wins over the
+    /// `WorkbenchTab` content until the toggle is tapped again.
+    @ViewBuilder
+    private var workSurfaceView: some View {
+        switch workSurface {
+        case .arrangement: ArrangementView(state: state)
+        case .session:     SessionGridView(state: state, timeline: timeline)
+        case nil:          mainWorkspaceView
+        }
+    }
+
     @ViewBuilder
     private var mainWorkspaceView: some View {
         switch state.activeTab {
-        case .dashboard:   DashboardView(state: state, timeline: timeline)
+        case .dashboard:   DashboardView(state: state, timeline: timeline, host: host)
         case .patterns:    MetalPatternView(state: state, host: host, timeline: timeline)
         case .pianoRoll:   PianoRollView(state: state, timeline: timeline)
         case .mixer:       MixerView(state: state, timeline: timeline, host: host)
         case .automation:  AutomationView(state: state)
         case .spatial:     MetalSpatialView(state: state)
-        case .spectral:    SpectralCanvasView(state: state, sampleBank: timeline?.audioEngine?.sampleBank)
-        case .instruments, .samples: SampleEditorView(sampleBank: timeline?.audioEngine?.sampleBank, host: host, state: state)
+        case .spectral:    SpectralCanvasView(state: state, timeline: timeline, sampleBank: timeline?.audioEngine?.sampleBank)
+        // The "Envelopes" tab renders the envelope editor; the waveform
+        // surface keeps SampleEditorView (D-95 — EnvelopeEditorView had zero
+        // construction sites).
+        case .instruments: EnvelopeEditorView(state: state, timeline: timeline)
+        case .samples:     SampleEditorView(sampleBank: timeline?.audioEngine?.sampleBank, host: host, state: state)
         case .video:       VideoSyncView(state: state)
         case .plugins:     PluginRackView(state: state, host: host)
         case .midi:        MIDIControlView(state: state)
@@ -183,13 +207,18 @@ struct TakesTabView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
             } else {
-                CompingView(state: state, channel: ch, bpm: bpm)
+                CompingView(state: state, channel: ch, bpm: bpm, timeline: timeline)
             }
         }
     }
 }
 
 // MARK: - Navigation Components
+
+/// Work surfaces outside the `WorkbenchTab` enum (PlaybackState.swift): the
+/// two shipped views that tab wiring cannot reach as enum cases. Toggled over
+/// the workspace content by `SurfaceButton` in the top toolbar.
+enum WorkSurface { case arrangement, session }
 
 struct ViewModeButton: View {
     let mode: WorkbenchTab; @Binding var current: WorkbenchTab; let icon: String
@@ -202,12 +231,32 @@ struct ViewModeButton: View {
     }
 }
 
+/// Toolbar toggle for a `WorkSurface` outside the `WorkbenchTab` enum. Marks
+/// itself active while its surface is shown; tapping the active toggle
+/// dismisses the surface and returns to the tab content.
+struct SurfaceButton: View {
+    let surface: WorkSurface
+    @Binding var active: WorkSurface?
+    let icon: String
+    let label: String
+    var body: some View {
+        Button(action: { active = active == surface ? nil : surface }) {
+            Image(systemName: icon).font(.system(size: 12, weight: .bold)).frame(width: 32, height: 28).background(active == surface ? StudioTheme.accent.opacity(0.2) : Color.clear).foregroundColor(active == surface ? StudioTheme.accent : .gray).cornerRadius(6)
+        }
+        .buttonStyle(.plain)
+        .help(label)
+    }
+}
+
 struct TransportView: View {
-    @Bindable var state: PlaybackState; let timeline: Timeline?
+    @Bindable var state: PlaybackState; let timeline: Timeline?; let host: AudioHost?
     var body: some View {
         HStack(spacing: 8) {
             // Play / Pause
-            Button(action: { NotificationCenter.default.post(name: NSNotification.Name("TransportToggle"), object: nil) }) {
+            // D-90: per-window routing — posts carry this window's
+            // AudioHost.instanceID so only THIS window's transport responds.
+            // (A nil object stays a legacy global broadcast.)
+            Button(action: { NotificationCenter.default.post(name: NSNotification.Name("TransportToggle"), object: host?.instanceID) }) {
                 Image(systemName: state.isPlaying ? "pause.fill" : "play.fill")
                     .foregroundColor(state.isPlaying ? .orange : .green)
                     .frame(width: 24, height: 24)
@@ -215,7 +264,7 @@ struct TransportView: View {
                 .help(state.isPlaying ? "Pause (Space)" : "Play (Space)")
 
             // Stop
-            Button(action: { NotificationCenter.default.post(name: NSNotification.Name("TransportStop"), object: nil) }) {
+            Button(action: { NotificationCenter.default.post(name: NSNotification.Name("TransportStop"), object: host?.instanceID) }) {
                 Image(systemName: "stop.fill").foregroundColor(.gray).frame(width: 24, height: 24)
             }.buttonStyle(.plain)
                 .help("Stop / panic (⌘.)")
@@ -273,6 +322,9 @@ struct TransportView: View {
 
 public struct DashboardView: View {
     let state: PlaybackState; let timeline: Timeline?
+    /// D-90: this window's AudioHost.instanceID, so the file-open posted
+    /// from the dashboard routes to this window (nil = legacy broadcast).
+    let host: AudioHost?
     public var body: some View {
         ZStack {
             StudioTheme.industrialGlow().ignoresSafeArea()
@@ -300,8 +352,9 @@ public struct DashboardView: View {
                             UTType(filenameExtension: "it")!,
                             UTType(filenameExtension: "s3m")!
                         ]
-                        p.title = "Open Tracker File"; 
-                        if p.runModal() == .OK, let url = p.url { NotificationCenter.default.post(name: NSNotification.Name("LoadModFileURL"), object: url) } 
+                        p.title = "Open Tracker File";
+                        // D-90: load into THIS window only (payload in userInfo).
+                        if p.runModal() == .OK, let url = p.url { NotificationCenter.default.post(name: NSNotification.Name("LoadModFileURL"), object: host?.instanceID, userInfo: ["url": url]) }
                     }
                 }
                 
@@ -377,7 +430,7 @@ struct StudioInspector: View {
                 switch state.inspectorMode {
                 case .instrument: InstrumentListView(state: state)
                 case .channel:    ChannelInspectorView(state: state)
-                case .browser:    SampleBrowserView(state: state)
+                case .browser:    SampleBrowserView(state: state, host: host)
                 }
             }
             
@@ -532,7 +585,7 @@ public struct SampleEditorView: View {
                 let p = NSOpenPanel()
                 p.allowedContentTypes = [.wav, .aiff, .mp3, .mpeg4Audio, UTType(filenameExtension: "flac")!, UTType(filenameExtension: "ogg")!]
                 p.title = "Import Sample (WAV / AIFF / MP3 / M4A / FLAC)"
-                if p.runModal() == .OK, let u = p.url { NotificationCenter.default.post(name: NSNotification.Name("LoadInstrumentFile"), object: u) } 
+                if p.runModal() == .OK, let u = p.url { NotificationCenter.default.post(name: NSNotification.Name("LoadInstrumentFile"), object: host?.instanceID, userInfo: ["url": u]) }
             }) { Label("IMPORT", systemImage: "plus.circle.fill").font(.system(size: 8, weight: .black)) }.buttonStyle(.bordered).controlSize(.small); RecordingControlsView(state: state, host: host) }.padding(.horizontal, 16).padding(.vertical, 10).background(StudioTheme.glassPanel())
             GeometryReader { geo in ZStack { Color.black.opacity(0.6); if let bank = sampleBank, let inst = state.instruments[state.selectedInstrument], inst.regionCount > 0 { WaveformRenderer(pointer: bank.samplePointer.advanced(by: inst.regions.0.offset), count: inst.regions.0.length).stroke(StudioTheme.gradient, lineWidth: 1.5); Path { path in for i in 0..<10 { let x = geo.size.width * CGFloat(i) / 10; path.move(to: CGPoint(x: x, y: 0)); path.addLine(to: CGPoint(x: x, y: geo.size.height)) } }.stroke(Color.white.opacity(0.05), lineWidth: 0.5) } else { VStack(spacing: 12) { Image(systemName: "waveform.path.badge.plus").font(.system(size: 30)).foregroundColor(.gray.opacity(0.3)); Text("DRAG AUDIO OR CLICK IMPORT").font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(.gray.opacity(0.5)) }.frame(maxWidth: .infinity, maxHeight: .infinity) } } }.frame(minHeight: 160, maxHeight: .infinity).overlay(Rectangle().stroke(Color.white.opacity(0.1), lineWidth: 1))
             HStack(spacing: 8) {
@@ -998,9 +1051,9 @@ public struct ViewportVirtualizer<Content: View>: View {
 }
 
 public struct SpectralCanvasView: View {
-    @Bindable var state: PlaybackState; let sampleBank: UnifiedSampleBank?
+    @Bindable var state: PlaybackState; let timeline: Timeline?; let sampleBank: UnifiedSampleBank?
     @State private var lines: [[CGPoint]] = []; @State private var currentLine: [CGPoint] = []; @State private var backgroundImage: NSImage? = nil
-    public init(state: PlaybackState, sampleBank: UnifiedSampleBank? = nil) { self.state = state; self.sampleBank = sampleBank }
+    public init(state: PlaybackState, timeline: Timeline? = nil, sampleBank: UnifiedSampleBank? = nil) { self.state = state; self.timeline = timeline; self.sampleBank = sampleBank }
     public var body: some View {
         VStack(spacing: 12) {
             HStack { VStack(alignment: .leading) { Text("SPECTRAL CANVAS").font(.system(size: 11, weight: .black, design: .monospaced)).foregroundStyle(StudioTheme.gradient); Text("Draw harmonics or trace image").font(.system(size: 8)).foregroundColor(.gray) }; Spacer(); HStack(spacing: 8) { Button("Load Image") { loadImage() }.buttonStyle(.bordered).controlSize(.small); Button("Clear") { lines.removeAll(); backgroundImage = nil }.buttonStyle(.bordered).controlSize(.small); Button("GENERATE") { generateHarmonics() }.buttonStyle(.borderedProminent).controlSize(.small) } }.padding(.horizontal)
@@ -1008,7 +1061,18 @@ public struct SpectralCanvasView: View {
         }
     }
     private func loadImage() { let p = NSOpenPanel(); p.allowedContentTypes = [.image, .png, .jpeg]; if p.runModal() == .OK, let u = p.url { backgroundImage = NSImage(contentsOf: u) } }
-    private func generateHarmonics() { let pts = lines.flatMap { $0 }; guard !pts.isEmpty, let bank = sampleBank else { return }; let instID = state.selectedInstrument; let offset = state.instruments.values.reduce(0) { max($0, $1.regionCount > 0 ? $1.regions.0.offset + $1.regions.0.length : 0) }; let avgY = pts.map { $0.y }.reduce(0, +) / CGFloat(pts.count); let freq = Float(220.0 + (200.0 - min(200.0, avgY))); OfflineDSP.generateHarmonicSample(bank: bank, offset: offset, length: 44100, baseFreq: freq); var inst = state.instruments[instID] ?? Instrument(); inst.nameString = "Spectral Synth"; inst.setSingleRegion(SampleRegion(offset: offset, length: 44100)); state.instruments[instID] = inst; state.textureInvalidationTrigger += 1; state.showStatus("Generated at \(Int(freq))Hz"); lines.removeAll(); currentLine.removeAll() }
+    /// Draws the harvested lines as an additive-harmonic sample. Reserves a
+    /// fresh dynamic-bank region — the legacy max(offset+length) idiom can
+    /// land inside reserved take/bank regions after import, recording or
+    /// freeze and corrupt them. Publishes after the instrument write: the
+    /// render thread reads the snapshot's private copy of the instrument
+    /// bank, so without a publish the new region stays inaudible until some
+    /// unrelated UI action publishes. Harmonic spacing is computed at the
+    /// engine's real rate; the 44100 fallback only applies when no engine
+    /// exists yet (D-67). The region carries that rate as its content rate
+    /// (`naturalRateHz`, V4-4) so dispatch triggers through it instead of
+    /// the legacy raw-step fallback.
+    private func generateHarmonics() { let pts = lines.flatMap { $0 }; guard !pts.isEmpty, let bank = sampleBank else { return }; let instID = state.selectedInstrument; let length = 44100; let projectRate = timeline?.audioEngine?.sampleRate ?? 44100; guard let offset = bank.reserve(count: length) else { state.showStatus("Sample bank full — cannot generate harmonics"); return }; let avgY = pts.map { $0.y }.reduce(0, +) / CGFloat(pts.count); let freq = Float(220.0 + (200.0 - min(200.0, avgY))); OfflineDSP.generateHarmonicSample(bank: bank, offset: offset, length: length, baseFreq: freq, sampleRate: projectRate); var inst = state.instruments[instID] ?? Instrument(); inst.nameString = "Spectral Synth"; inst.setSingleRegion(SampleRegion(offset: offset, length: length, naturalRateHz: Float(projectRate))); state.instruments[instID] = inst; timeline?.publishSnapshot(); state.textureInvalidationTrigger += 1; state.showStatus("Generated at \(Int(freq))Hz"); lines.removeAll(); currentLine.removeAll() }
 }
 
 public struct NeuralIntelligenceView: View {
@@ -1196,6 +1260,16 @@ public struct NeuralIntelligenceView: View {
 
     // MARK: - Generators
 
+    /// Generator noteOn velocity convention: `value2` carries a 0…1 velocity
+    /// and the engine reads 0 as silence, so every generated noteOn sets an
+    /// explicit velocity. Pitched generators use 0.8 — the same default as
+    /// `JITConsoleView.defaultNoteVelocity` / PianoRollView — and drum
+    /// generators use fixed per-voice hits so output stays deterministic.
+    private static let melodicVelocity: Float = 0.8
+    private static let kickVelocity: Float = 1.0
+    private static let snareVelocity: Float = 0.9
+    private static let hatVelocity: Float = 0.7
+
     private func markovMelody() {
         // Snapshot the inputs the Task needs before crossing actors so we
         // don't reach back into MainActor-isolated state from inside.
@@ -1224,10 +1298,10 @@ public struct NeuralIntelligenceView: View {
                 results.append((r, Float(440.0 * pow(2.0, (Double(seed) - 69.0) / 12.0))))
             }
             await MainActor.run {
-                state.snapshotForUndo(label: "Markov Melody")
+                state.snapshotForUndo(pattern: pat, label: "Markov Melody")
                 for (r, f) in results {
                     state.sequencerData.events[(pat * 64 + r) * kMaxChannels + ch] =
-                        TrackerEvent(type: .noteOn, channel: UInt8(ch), instrument: 1, value1: f)
+                        TrackerEvent(type: .noteOn, channel: UInt8(ch), instrument: 1, value1: f, value2: Self.melodicVelocity)
                 }
                 timeline?.publishSnapshot()
                 state.textureInvalidationTrigger += 1
@@ -1245,8 +1319,8 @@ public struct NeuralIntelligenceView: View {
         for i in 0..<64 {
             let r = i % 16
             let off = (pat * 64 + i) * kMaxChannels
-            if kick[r]  { state.sequencerData.events[off + 0] = TrackerEvent(type: .noteOn, channel: 0, instrument: 1, value1: 440) }
-            if snare[r] { state.sequencerData.events[off + 1] = TrackerEvent(type: .noteOn, channel: 1, instrument: 2, value1: 440) }
+            if kick[r]  { state.sequencerData.events[off + 0] = TrackerEvent(type: .noteOn, channel: 0, instrument: 1, value1: 440, value2: Self.kickVelocity) }
+            if snare[r] { state.sequencerData.events[off + 1] = TrackerEvent(type: .noteOn, channel: 1, instrument: 2, value1: 440, value2: Self.snareVelocity) }
         }
         timeline?.publishSnapshot()
         state.textureInvalidationTrigger += 1
@@ -1262,7 +1336,7 @@ public struct NeuralIntelligenceView: View {
         for (i, val) in seq.prefix(64).enumerated() {
             let f = Float(261.63 * pow(2.0, Double(val) / 12.0))
             state.sequencerData.events[(pat * 64 + i) * kMaxChannels + ch] =
-                TrackerEvent(type: .noteOn, channel: UInt8(ch), instrument: 1, value1: f)
+                TrackerEvent(type: .noteOn, channel: UInt8(ch), instrument: 1, value1: f, value2: Self.melodicVelocity)
         }
         timeline?.publishSnapshot()
         state.textureInvalidationTrigger += 1
@@ -1278,7 +1352,8 @@ public struct NeuralIntelligenceView: View {
             let ev = state.sequencerData.events[off]
             if ev.type == .noteOn {
                 state.sequencerData.events[off + 2] =
-                    TrackerEvent(type: .noteOn, channel: 2, instrument: ev.instrument, value1: ev.value1 * interval)
+                    TrackerEvent(type: .noteOn, channel: 2, instrument: ev.instrument, value1: ev.value1 * interval,
+                                 value2: ev.value2 > 0 ? ev.value2 : Self.melodicVelocity)
             }
         }
         timeline?.publishSnapshot()
@@ -1298,7 +1373,7 @@ public struct NeuralIntelligenceView: View {
             let midi   = rootMidi + scaleSteps[degree]
             let f = Float(440.0 * pow(2.0, (Double(midi) - 69.0) / 12.0))
             state.sequencerData.events[(pat * 64 + r) * kMaxChannels + ch] =
-                TrackerEvent(type: .noteOn, channel: UInt8(ch), instrument: 2, value1: f)
+                TrackerEvent(type: .noteOn, channel: UInt8(ch), instrument: 2, value1: f, value2: Self.melodicVelocity)
         }
         timeline?.publishSnapshot()
         state.textureInvalidationTrigger += 1
@@ -1314,24 +1389,24 @@ public struct NeuralIntelligenceView: View {
             // Style-specific patterns.
             switch genStyle {
             case .techno:
-                if r % 4 == 0 { state.sequencerData.events[off + 0] = TrackerEvent(type: .noteOn, channel: 0, instrument: 1, value1: 440) }
-                if r == 4 || r == 12 { state.sequencerData.events[off + 1] = TrackerEvent(type: .noteOn, channel: 1, instrument: 2, value1: 440) }
-                if r % 2 == 1 { state.sequencerData.events[off + 2] = TrackerEvent(type: .noteOn, channel: 2, instrument: 3, value1: 440) }
+                if r % 4 == 0 { state.sequencerData.events[off + 0] = TrackerEvent(type: .noteOn, channel: 0, instrument: 1, value1: 440, value2: Self.kickVelocity) }
+                if r == 4 || r == 12 { state.sequencerData.events[off + 1] = TrackerEvent(type: .noteOn, channel: 1, instrument: 2, value1: 440, value2: Self.snareVelocity) }
+                if r % 2 == 1 { state.sequencerData.events[off + 2] = TrackerEvent(type: .noteOn, channel: 2, instrument: 3, value1: 440, value2: Self.hatVelocity) }
             case .dnb:
-                if r == 0 || r == 10 { state.sequencerData.events[off + 0] = TrackerEvent(type: .noteOn, channel: 0, instrument: 1, value1: 440) }
-                if r == 4 || r == 12 { state.sequencerData.events[off + 1] = TrackerEvent(type: .noteOn, channel: 1, instrument: 2, value1: 440) }
+                if r == 0 || r == 10 { state.sequencerData.events[off + 0] = TrackerEvent(type: .noteOn, channel: 0, instrument: 1, value1: 440, value2: Self.kickVelocity) }
+                if r == 4 || r == 12 { state.sequencerData.events[off + 1] = TrackerEvent(type: .noteOn, channel: 1, instrument: 2, value1: 440, value2: Self.snareVelocity) }
             case .ambient:
-                if r % 8 == 0 { state.sequencerData.events[off + 0] = TrackerEvent(type: .noteOn, channel: 0, instrument: 1, value1: 220) }
+                if r % 8 == 0 { state.sequencerData.events[off + 0] = TrackerEvent(type: .noteOn, channel: 0, instrument: 1, value1: 220, value2: Self.kickVelocity) }
             case .hiphop:
-                if r == 0 || r == 8 { state.sequencerData.events[off + 0] = TrackerEvent(type: .noteOn, channel: 0, instrument: 1, value1: 440) }
-                if r == 4 || r == 12 { state.sequencerData.events[off + 1] = TrackerEvent(type: .noteOn, channel: 1, instrument: 2, value1: 440) }
-                if r % 2 == 1 && Bool.random() { state.sequencerData.events[off + 2] = TrackerEvent(type: .noteOn, channel: 2, instrument: 3, value1: 440) }
+                if r == 0 || r == 8 { state.sequencerData.events[off + 0] = TrackerEvent(type: .noteOn, channel: 0, instrument: 1, value1: 440, value2: Self.kickVelocity) }
+                if r == 4 || r == 12 { state.sequencerData.events[off + 1] = TrackerEvent(type: .noteOn, channel: 1, instrument: 2, value1: 440, value2: Self.snareVelocity) }
+                if r % 2 == 1 && Bool.random() { state.sequencerData.events[off + 2] = TrackerEvent(type: .noteOn, channel: 2, instrument: 3, value1: 440, value2: Self.hatVelocity) }
             case .jazz:
-                if [0, 5, 10].contains(r) { state.sequencerData.events[off + 0] = TrackerEvent(type: .noteOn, channel: 0, instrument: 1, value1: 440) }
-                if r == 4 || r == 12 { state.sequencerData.events[off + 1] = TrackerEvent(type: .noteOn, channel: 1, instrument: 2, value1: 440) }
+                if [0, 5, 10].contains(r) { state.sequencerData.events[off + 0] = TrackerEvent(type: .noteOn, channel: 0, instrument: 1, value1: 440, value2: Self.kickVelocity) }
+                if r == 4 || r == 12 { state.sequencerData.events[off + 1] = TrackerEvent(type: .noteOn, channel: 1, instrument: 2, value1: 440, value2: Self.snareVelocity) }
             case .breakbeat:
-                if [0, 6, 10].contains(r) { state.sequencerData.events[off + 0] = TrackerEvent(type: .noteOn, channel: 0, instrument: 1, value1: 440) }
-                if r == 4 || r == 12 { state.sequencerData.events[off + 1] = TrackerEvent(type: .noteOn, channel: 1, instrument: 2, value1: 440) }
+                if [0, 6, 10].contains(r) { state.sequencerData.events[off + 0] = TrackerEvent(type: .noteOn, channel: 0, instrument: 1, value1: 440, value2: Self.kickVelocity) }
+                if r == 4 || r == 12 { state.sequencerData.events[off + 1] = TrackerEvent(type: .noteOn, channel: 1, instrument: 2, value1: 440, value2: Self.snareVelocity) }
             }
         }
         timeline?.publishSnapshot()
@@ -1355,7 +1430,7 @@ public struct NeuralIntelligenceView: View {
                 let off = (pat * 64 + beatStart) * kMaxChannels + offset + 4
                 let f = Float(440.0 * pow(2.0, (Double(midi) - 69.0) / 12.0))
                 state.sequencerData.events[off] =
-                    TrackerEvent(type: .noteOn, channel: UInt8(offset + 4), instrument: 1, value1: f)
+                    TrackerEvent(type: .noteOn, channel: UInt8(offset + 4), instrument: 1, value1: f, value2: Self.melodicVelocity)
             }
         }
         timeline?.publishSnapshot()
@@ -1509,6 +1584,9 @@ class JITWindowManager {
 @MainActor
 struct SampleBrowserView: View {
     @Bindable var state: PlaybackState
+    /// D-90: this window's AudioHost.instanceID, so files opened from the
+    /// browser route to this window (nil = legacy broadcast).
+    let host: AudioHost?
     @State private var items: [URL] = []
     
     var body: some View {
@@ -1535,9 +1613,9 @@ struct SampleBrowserView: View {
                             } else {
                                 let ext = url.pathExtension.lowercased()
                                 if ["mod", "mad", "xm", "it"].contains(ext) {
-                                    NotificationCenter.default.post(name: NSNotification.Name("LoadModFileURL"), object: url)
+                                    NotificationCenter.default.post(name: NSNotification.Name("LoadModFileURL"), object: host?.instanceID, userInfo: ["url": url])
                                 } else {
-                                    NotificationCenter.default.post(name: NSNotification.Name("LoadInstrumentFile"), object: url)
+                                    NotificationCenter.default.post(name: NSNotification.Name("LoadInstrumentFile"), object: host?.instanceID, userInfo: ["url": url])
                                 }
                             }
                         }

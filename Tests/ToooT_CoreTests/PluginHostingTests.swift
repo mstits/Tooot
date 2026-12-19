@@ -1,6 +1,7 @@
 /*
  *  PROJECT ToooT (Tests)
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
+ *  Plugin hosting — AUv3 discovery, load state, and rack bookkeeping.
  */
 
 import XCTest
@@ -15,22 +16,21 @@ final class PluginHostingTests: XCTestCase {
     func testPluginDiscovery() async {
         let manager = AUv3HostManager()
         manager.discoverPlugins()
-        
-        // Note: In a CI environment, availablePlugins might be empty unless there are standard system plugins.
-        // But we can check that it doesn't crash and returns the private set.
-        let plugins = manager.availablePlugins
-        print("Discovered \(plugins.count) AUv3 plugins.")
-        
-        // Standard macOS systems usually have at least Apple's built-in AUs.
-        // On a headless CI runner, this might be 0, so we just verify the call works.
-        XCTAssertNotNil(plugins)
+
+        // Falsifiable contract of a completed scan: the manager records that it
+        // scanned, and the result is a well-defined (possibly empty) list — on a
+        // headless CI runner zero plugins is a valid outcome, but the scan itself
+        // must have run and be reproducible.
+        XCTAssertTrue(manager.hasScanned, "AUv3 discovery must record a completed scan")
+        let first = manager.availablePlugins.count
+        manager.discoverPlugins()
+        XCTAssertEqual(manager.availablePlugins.count, first,
+                       "Discovery must be deterministic (first \(first), second \(manager.availablePlugins.count))")
+        print("Discovered \(first) AUv3 plugins.")
     }
-    
+
     @MainActor
     func testExternalInstrumentLoading() async throws {
-        let host = AudioHost()
-        try await host.setup()
-        
         // Mock a MusicDevice component description (e.g., A DLSMusicDevice)
         let desc = AudioComponentDescription(
             componentType: kAudioUnitType_MusicDevice,
@@ -39,25 +39,25 @@ final class PluginHostingTests: XCTestCase {
             componentFlags: 0,
             componentFlagsMask: 0
         )
-        
-        // Check if this component exists on the system before attempting to load
-        if let _ = AVAudioUnitComponentManager.shared().components(matching: desc).first {
-            do {
-                try await host.loadPlugin(component: desc, for: 0)
-                XCTAssertTrue(true, "Successfully loaded external instrument into channel 0")
-            } catch {
-                XCTFail("Failed to load existing Apple Music Device: \(error)")
-            }
-        } else {
-            print("DLSMusicDevice not found on this system, skipping load test.")
+
+        // Check if this component exists on the system BEFORE host.setup() —
+        // setup() builds the full AVAudioEngine stack, which can throw on a
+        // headless runner; that must surface as an XCTSkip, not a hard failure.
+        // Absence is environmental → visible skip, never a silent pass.
+        guard AVAudioUnitComponentManager.shared().components(matching: desc).first != nil else {
+            throw XCTSkip("DLSMusicDevice not present on this system")
         }
-    }
-    
-    @MainActor
-    func testEffectLoading() async throws {
+
         let host = AudioHost()
         try await host.setup()
-        
+        try await host.loadPlugin(component: desc, for: 0)
+        XCTAssertTrue(host.loadedPluginsSnapshot.contains { $0.id == "0_inst" },
+                      "Host must record the loaded instrument in channel 0's instrument slot " +
+                      "(slots: \(host.loadedPluginsSnapshot.map { $0.id }))")
+    }
+
+    @MainActor
+    func testEffectLoading() async throws {
         // Mock an Effect component description (e.g., Peak Limiter)
         let desc = AudioComponentDescription(
             componentType: kAudioUnitType_Effect,
@@ -66,16 +66,19 @@ final class PluginHostingTests: XCTestCase {
             componentFlags: 0,
             componentFlagsMask: 0
         )
-        
-        if let _ = AVAudioUnitComponentManager.shared().components(matching: desc).first {
-            do {
-                try await host.loadPlugin(component: desc, for: 0)
-                XCTAssertTrue(true, "Successfully loaded external effect into channel 0")
-            } catch {
-                XCTFail("Failed to load existing Apple Peak Limiter: \(error)")
-            }
-        } else {
-            print("PeakLimiter not found on this system, skipping load test.")
+
+        // Component-existence guard BEFORE host.setup() — same headless-runner
+        // rationale as testExternalInstrumentLoading: a throw inside setup()
+        // must be an XCTSkip, not a hard failure.
+        guard AVAudioUnitComponentManager.shared().components(matching: desc).first != nil else {
+            throw XCTSkip("PeakLimiter not present on this system")
         }
+
+        let host = AudioHost()
+        try await host.setup()
+        try await host.loadPlugin(component: desc, for: 0)
+        XCTAssertTrue(host.loadedPluginsSnapshot.contains { $0.id.hasPrefix("0_") },
+                      "Host must record the loaded effect in channel 0's insert slots " +
+                      "(slots: \(host.loadedPluginsSnapshot.map { $0.id }))")
     }
 }

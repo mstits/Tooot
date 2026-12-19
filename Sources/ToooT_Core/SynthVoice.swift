@@ -1,6 +1,6 @@
 /*
  *  PROJECT ToooT (ToooT_Core)
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
  */
 
 import Foundation
@@ -73,6 +73,15 @@ public struct SynthVoice {
     public var frequency:         Float = 440.0
     public var targetFrequency:   Float = 440.0
     public var velocity:          Float = 0.0
+    /// Per-note MPE pressure as an amplitude MULTIPLIER on the strike
+    /// velocity, not a replacement for it. 1.0 = no change: the MPE resting
+    /// value (pressure 0) leaves the held note at its strike level, and
+    /// trigger() resets the field so every new note starts unaffected. Full
+    /// pressure scales up to 2.0 (+6 dB swell); the master limiter bounds the
+    /// summed result. Tracker volume-slide effects keep mutating `velocity`
+    /// alone, so pressure and slides compose instead of fighting over one
+    /// field.
+    public var pressureGain:      Float = 1.0
     public var currentPanning:    Float = 0.5
     public var sampleOffset:      Int   = 0
     public var sampleLength:      Int   = 0
@@ -104,8 +113,34 @@ public struct SynthVoice {
 
     public init() {}
 
+    /// Starts a voice. The rate basis is CONTENT HZ — the natural sample rate
+    /// of the region's stored PCM, in stored samples per real second.
+    /// `process` performs the Hz→rate conversion at the render boundary,
+    /// dividing by the LIVE session sample rate on every call, so the stored
+    /// Hz value never needs rewriting when the session rate changes (V4-4).
+    /// Two inputs carry the basis:
+    /// - `rateHz` — the dedicated content-rate field
+    ///   (`SampleRegion.naturalRateHz`), preferred whenever it is finite and
+    ///   > 0. Bank-PCM one-shots (audio clips, take comp regions, session
+    ///   audio cells, channel freeze) must trigger through it; whoever writes
+    ///   PCM into the bank sets the region's field to the rate the PCM was
+    ///   stored at.
+    /// - `frequency` — legacy fallback: musical Hz from TrackerEvent.value1,
+    ///   passed through unchanged by the noteOn dispatch (see
+    ///   AudioRenderNode). Consumed as the rate basis as-is; converting note
+    ///   Hz → content rate still needs per-region tuning data that does not
+    ///   exist yet.
+    ///
+    /// Rate composition order — each stage multiplies the previous one:
+    /// content Hz (`rateHz`, else `frequency`) → rootNote transpose
+    /// 2^((note − rootNote)/12), clamped to ±96 semitones so the factor stays
+    /// strictly positive (D-54) → MOD finetune 2^(finetune/96). Per-tick
+    /// effects (arpeggio / vibrato / portamento) then modulate around the
+    /// composed `originalFrequency`, and `process` divides by the live sample
+    /// rate last.
     public mutating func trigger(
         frequency:       Float,
+        rateHz:          Float         = 0,
         velocity:        Float,
         offset:          Int,
         length:          Int,
@@ -120,15 +155,32 @@ public struct SynthVoice {
         panningEnvOn:    Bool          = false,
         pitchEnvOn:      Bool          = false,
         finetune:        Int8          = 0,
+        note:            Int           = 60,
+        rootNote:        Int           = 60,
         defaultPan:      Float         = 0.5
     ) {
+        // Rate basis: the dedicated content-rate field wins when present; the
+        // legacy `frequency` (musical Hz from value1) is the fallback basis.
+        let baseRate = rateHz.isFinite && rateHz > 0 ? rateHz : frequency
+        // D-54: retune the rate basis so a region recorded at `rootNote`
+        // plays in pitch when triggered by `note`. Clamped to ±96 semitones —
+        // a factor of zero would stall the phase loop below.
+        let rootSemitones = Float(max(-96, min(96, note - rootNote)))
+        let rootTranspose = rootSemitones != 0 ? powf(2.0, rootSemitones / 12.0) : 1.0
         // Apply MOD finetune: each unit = 1/8 semitone = pow(2, 1/96).
-        // Skip the exp call entirely when finetune is zero (the common case).
-        let tunedFreq          = finetune != 0 ? frequency * powf(2.0, Float(finetune) / 96.0) : frequency
+        // Skip the exp calls entirely when no retuning is active (the common
+        // case).
+        let tunedFreq: Float
+        if rootTranspose == 1.0 && finetune == 0 {
+            tunedFreq = baseRate
+        } else {
+            tunedFreq = baseRate * rootTranspose * powf(2.0, Float(finetune) / 96.0)
+        }
         self.frequency         = tunedFreq
         self.originalFrequency = tunedFreq
         self.targetFrequency   = tunedFreq
         self.velocity          = velocity
+        self.pressureGain      = 1.0
         self.sampleOffset      = offset
         self.sampleLength      = length
         self.isStereo          = isStereo
@@ -228,7 +280,9 @@ public struct SynthVoice {
     }
 
     /// Sets the sample playback start position (effect 9xx — Sample Offset).
-    /// Must be called after trigger().
+    /// Must be called after trigger(). The position is REGION-RELATIVE — it
+    /// indexes from the region start, matching the phase convention in
+    /// `process`; the region's bank offset lives in `sampleOffset` alone.
     public mutating func setSampleOffset(_ offset: Int) {
         guard active, offset < sampleLength else { return }
         currentPhase = Float(offset)
@@ -247,6 +301,27 @@ public struct SynthVoice {
     ) {
         guard active else { return }
 
+        // Hard backstop against torn or corrupted region metadata: a voice
+        // whose offset+length runs past the bank slab must never read out of
+        // bounds, whatever the trigger stored. Clamped here rather than at the
+        // trigger sites because this is the last line of defense shared by
+        // every trigger path. Stereo regions are interleaved — sampleLength
+        // counts frames, each consuming two Float slots.
+        let bankCap = sampleBank.totalSamples
+        if sampleOffset < 0 || sampleOffset >= bankCap { active = false; return }
+        let maxFrames = isStereo ? (bankCap - sampleOffset) / 2 : (bankCap - sampleOffset)
+        if sampleLength > maxFrames { sampleLength = maxFrames }
+        if sampleLength <= 0 { active = false; return }
+        // Loop bounds derive from the same region — keep the wrap window
+        // inside the clamped region so the hermite neighbor reads stay in
+        // bounds too.
+        if loopStart < 0 || loopStart >= sampleLength {
+            loopStart = 0; loopLength = 0; loopType = .none
+        } else if loopLength > sampleLength - loopStart {
+            loopLength = sampleLength - loopStart
+            if loopLength <= 2 { loopLength = 0; loopType = .none }
+        }
+
         let envVal = calculateEnvelopeValue(env: volumeEnvelope)
         
         // Tremolo modulation
@@ -257,7 +332,14 @@ public struct SynthVoice {
             tremoloMod = sinVal * Float(y) / 64.0
         }
         
-        let targetGain = (velocity + tremoloMod).clamped(to: 0...1.0) * envVal
+        // Pressure swells past unity (up to 2× = +6 dB at full MPE pressure,
+        // see `pressureGain`), so the gain is floored at zero only — tremolo
+        // can drive the sum negative — and NOT clamped at the top: a 0...1
+        // clamp would silence the swell on every note struck above velocity
+        // 0.5. The summed master bus is bounded downstream by the master
+        // limiter (or its tanh soft-clip fallback), which is the bound the
+        // `pressureGain` contract documents.
+        let targetGain = max(0, velocity * pressureGain + tremoloMod) * envVal
 
         let panVal = calculateEnvelopeValue(env: panningEnvelope)
         if !panningEnvelope.isEmpty { currentPanning = panVal }
@@ -274,8 +356,17 @@ public struct SynthVoice {
 
         var activeCount = 0
 
-        let grainSamples = max(1.0, grainSize * sampleRate)
-        let wtOffset = wavetableIndex * Float(max(0, sampleLength - 2048))
+        // Wavetable scan position, REGION-RELATIVE: `startPtr` below is
+        // already advanced by sampleOffset, so the scan window never re-adds
+        // it (V6-3). The index is clamped to [0, 1] to keep the window inside
+        // the region.
+        let wtOffset = min(max(wavetableIndex, 0), 1) * Float(max(0, sampleLength - 2048))
+        // Grain length in samples, clamped to the span the scan window still
+        // has below the region end (`wtOffset` can sit up to 2048 frames
+        // before it) — a window longer than the region would wrap or read
+        // past the region-end guard.
+        let grainSamples = max(1.0, min(grainSize * sampleRate,
+                                        Float(sampleLength) - wtOffset))
 
         // Fast path: non-looping, forward sampler. Compute activeCount analytically and
         // fill positionsScratch with vDSP_vramp — eliminates the scalar position loop.
@@ -295,16 +386,26 @@ public struct SynthVoice {
                 // Recompute step each sample for ping-pong (direction may flip)
                 let step = stepBase * loopDirection
 
+                // Phase is REGION-RELATIVE for every mode: `startPtr` below
+                // is already advanced by sampleOffset, so a window that added
+                // sampleOffset again would read at 2× the offset and trip the
+                // region-end guard on sample one for any real bank region
+                // whose offset ≥ its length (V6-3). The sampler path was
+                // already region-relative; granular and wavetable were not.
                 if synthMode == .granular {
-                    let startPhase = Float(sampleOffset) + wtOffset
-                    if currentPhase < startPhase || currentPhase > startPhase + grainSamples {
-                        currentPhase = startPhase
+                    if currentPhase < wtOffset || currentPhase > wtOffset + grainSamples {
+                        currentPhase = wtOffset
                     }
                 } else if synthMode == .wavetable {
-                    let startPhase = Float(sampleOffset) + wtOffset
-                    let tableLen = Float(loopLength > 2 ? loopLength : 2048)
-                    if currentPhase < startPhase || currentPhase > startPhase + tableLen {
-                        currentPhase = startPhase
+                    // Table length clamped to the span left below the region
+                    // end, and the wrap test is `>=` so a scan at index 1 —
+                    // whose window end lands exactly on the region end —
+                    // wraps like every other index instead of tripping the
+                    // region-end guard.
+                    let tableLen = max(1.0, min(Float(loopLength > 2 ? loopLength : 2048),
+                                                Float(sampleLength) - wtOffset))
+                    if currentPhase < wtOffset || currentPhase >= wtOffset + tableLen {
+                        currentPhase = wtOffset
                     }
                 } else if isLooping {
                     if loopType == .pingPong {
@@ -393,8 +494,11 @@ public struct SynthVoice {
                 vDSP_vma(scratchBuffer, 1, positionsScratch, 1, mono, 1, mono, 1, vDSP_Length(activeCount))
             }
         } else {
-            let frameCount = sampleLength / 2  // interleaved stereo: 2 floats per frame
-            let maxFrame = max(0, frameCount - 2) // leave room for hermite +1
+            // Stereo sampleLength counts FRAMES and the phase ramp runs in
+            // frame units — the reads below scale frame indices by two into
+            // the interleaved slots — so the hermite neighbors cap at the
+            // last usable frame of the region.
+            let maxFrame = max(0, sampleLength - 2) // leave room for hermite +1
             for i in 0..<activeCount {
                 let phase = positionsScratch[i]
                 let idx = Int(phase)

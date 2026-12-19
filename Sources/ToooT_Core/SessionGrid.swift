@@ -105,34 +105,77 @@ public final class SessionGrid: @unchecked Sendable, Codable {
     /// loop from restarting every UI tick.
     public var liveSinceBeat: [Int: Double] = [:]
 
+    /// Beat length of one quantization interval. `.immediate` has no
+    /// interval — it never snaps (nil).
+    static func quantStep(_ quant: LaunchQuantization) -> Double? {
+        switch quant {
+        case .immediate: return nil
+        case .eighth:    return 0.5
+        case .quarter:   return 1
+        case .half:      return 2
+        case .bar:       return 4
+        case .twoBar:    return 8
+        case .fourBar:   return 16
+        }
+    }
+
     /// Quantize `nowBeat` up to the next boundary for `quant`.
     public static func nextBoundary(after nowBeat: Beats, quant: LaunchQuantization) -> Beats {
-        let step: Double
-        switch quant {
-        case .immediate: return nowBeat
-        case .eighth:    step = 0.5
-        case .quarter:   step = 1
-        case .half:      step = 2
-        case .bar:       step = 4
-        case .twoBar:    step = 8
-        case .fourBar:   step = 16
-        }
+        guard let step = quantStep(quant) else { return nowBeat }
         let snapped = ceil(nowBeat.value / step) * step
         return Beats(snapped)
     }
 
+    /// Quantize `nowBeat` up to the next boundary that falls inside one of
+    /// `playableSpans` — the half-open beat spans the transport occupies
+    /// (pattern p spans [p*16, p*16+16); the session view derives them from
+    /// the order list). A plain `nextBoundary` can land in a span the
+    /// playhead never crosses: with order [0,1,3], a bar-quantized launch at
+    /// beat 30 snaps to 32, which opens unplayed pattern 2 — the pending
+    /// then only promotes when a later played span's beats pass it, many
+    /// bars late, with `liveSinceBeat` anchored in the skipped past so the
+    /// clip starts mid-loop. Stepping one quant interval per skipped span
+    /// queues the launch at the first boundary the playhead actually sits
+    /// at (beat 48, pattern 3's first row). Returns nil when no playable
+    /// boundary remains below the highest playable span's end — past it the
+    /// transport wraps to a lower beat, so no further boundary is ever
+    /// crossed; the caller should drop the launch, matching the
+    /// past-ceiling drop in Timeline.syncEngineToUI. Passing nil keeps the
+    /// plain quantization for callers without transport knowledge.
+    public static func nextPlayableBoundary(after nowBeat: Beats, quant: LaunchQuantization,
+                                            playableSpans: [Range<Double>]?) -> Beats? {
+        guard let step = quantStep(quant) else { return nowBeat }
+        guard let spans = playableSpans else {
+            return SessionGrid.nextBoundary(after: nowBeat, quant: quant)
+        }
+        let limit = spans.map(\.upperBound).max() ?? 0
+        var snapped = ceil(nowBeat.value / step) * step
+        while snapped < limit, !spans.contains(where: { $0.contains(snapped) }) {
+            snapped += step
+        }
+        return spans.contains(where: { $0.contains(snapped) }) ? Beats(snapped) : nil
+    }
+
     public func launchCell(row: Int, col: Int, nowBeat: Beats,
-                           quant: LaunchQuantization? = nil) {
+                           quant: LaunchQuantization? = nil,
+                           playableSpans: [Range<Double>]? = nil) {
         guard cell(row: row, col: col)?.clip != nil else { return }
         let q = quant ?? defaultQuantization
-        pendingLaunches[col] = (row, SessionGrid.nextBoundary(after: nowBeat, quant: q))
+        // `playableSpans` re-anchors the boundary out of skipped patterns'
+        // spans — or drops the launch when none remains; nil keeps the plain
+        // quantization.
+        guard let at = SessionGrid.nextPlayableBoundary(after: nowBeat, quant: q,
+                                                        playableSpans: playableSpans) else { return }
+        pendingLaunches[col] = (row, at)
     }
 
     public func launchScene(_ row: Int, nowBeat: Beats,
-                            quant: LaunchQuantization? = nil) {
+                            quant: LaunchQuantization? = nil,
+                            playableSpans: [Range<Double>]? = nil) {
         for col in 0..<numCols {
             if cell(row: row, col: col)?.clip != nil {
-                launchCell(row: row, col: col, nowBeat: nowBeat, quant: quant)
+                launchCell(row: row, col: col, nowBeat: nowBeat, quant: quant,
+                           playableSpans: playableSpans)
             }
         }
     }

@@ -1,6 +1,6 @@
 /*
  *  PROJECT ToooT (ToooT_UI)
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
  *  Industrial Plugin Rack — Modular Signal Chain.
  */
 
@@ -37,7 +37,7 @@ public struct PluginRackView: View {
                     LoadedPluginsSection(host: host, openPluginUI: { id in
                         pluginUIWindow = PluginUIIdentifier(id: id)
                     })
-                    RackSection(title: "EXTERNAL AUv3 HOST", subtitle: "Kontakt, Massive, Serum (macOS 16)", plugs: auv3Plugs, color: .purple, state: state)
+                    RackSection(title: "EXTERNAL AUv3 HOST", subtitle: "Kontakt, Massive, Serum (macOS 15+)", plugs: auv3Plugs, color: .purple, state: state)
                     RackSection(title: "ANALOG-EMU OFFLINE", subtitle: "High-Precision Sample Forge", plugs: filterPlugs, color: .cyan, state: state)
                     RackSection(title: "DIGITAL LOGIC ENGINE", subtitle: "Algorithmic Pattern Mutators", plugs: digitalPlugs, color: .green, state: state)
                     RackSection(title: "SIGNAL BRIDGING", subtitle: "External IO & Transpilation", plugs: ioPlugs, color: .orange, state: state)
@@ -58,18 +58,28 @@ private struct PluginUIIdentifier: Identifiable, Hashable { let id: String }
 
 /// Lists currently-loaded AUv3 plugins on the rack. Each row offers a
 /// "Show UI" button that pops the plugin's native NSViewController via
-/// `AUv3PluginWindow` (cached per instance).
+/// `AUv3PluginWindow` (cached per instance). A plugin the render path does
+/// NOT actually process (chain full, or a per-channel insert waiting on the
+/// AudioRenderNode pre-sum hook) gets a BYPASS badge plus a per-row status
+/// line — loaded must never be mistaken for audible.
 private struct LoadedPluginsSection: View {
     let host: AudioHost?
     let openPluginUI: (String) -> Void
 
     var body: some View {
         let snapshot = host?.loadedPluginsSnapshot ?? []
+        let activation = host?.loadedPluginsActivationSnapshot ?? []
+        let statusByID = Dictionary(uniqueKeysWithValues: activation.map { ($0.id, $0) })
+        let inactive = activation.filter { !$0.active }
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .bottom) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("LOADED AUv3 INSERTS").font(.system(size: 11, weight: .black, design: .monospaced)).foregroundColor(.purple)
-                    Text("\(snapshot.count) live · click to open native UI").font(.system(size: 8, weight: .bold)).foregroundColor(.white.opacity(0.4))
+                    Text(inactive.isEmpty
+                         ? "\(snapshot.count) live · click to open native UI"
+                         : "\(snapshot.count) loaded · \(inactive.count) bypassed — bypassed slots do not process audio")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundColor(inactive.isEmpty ? .white.opacity(0.4) : .orange)
                 }
                 Spacer()
                 Rectangle().fill(Color.purple.opacity(0.3)).frame(height: 1).padding(.bottom, 4)
@@ -84,16 +94,43 @@ private struct LoadedPluginsSection: View {
                             HStack {
                                 Image(systemName: "fx").font(.system(size: 10, weight: .bold)).foregroundColor(.purple)
                                 Text(id).font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundColor(.white)
+                                if let st = statusByID[id], !st.active {
+                                    Text("BYPASS")
+                                        .font(.system(size: 7, weight: .black, design: .monospaced))
+                                        .foregroundColor(.orange)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(Color.orange.opacity(0.15)))
+                                }
                                 Spacer()
                                 Image(systemName: "rectangle.expand.vertical").font(.system(size: 9)).foregroundColor(.secondary)
                             }
                             .padding(10)
                             .background(StudioTheme.glassPanel())
                             .cornerRadius(6)
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.purple.opacity(0.4), lineWidth: 1))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(
+                                (statusByID[id]?.active ?? false) ? Color.purple.opacity(0.4) : Color.orange.opacity(0.5),
+                                lineWidth: 1))
                         }
                         .buttonStyle(.plain)
                     }
+                }
+                if !inactive.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        // Key paths cannot address tuple elements, so iterate
+                        // the snapshot by index.
+                        ForEach(inactive.indices, id: \.self) { i in
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 8, weight: .bold))
+                                    .foregroundColor(.orange)
+                                Text("\(inactive[i].id) — \(inactive[i].reason)")
+                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                    .foregroundColor(.orange.opacity(0.9))
+                            }
+                        }
+                    }
+                    .padding(.top, 4)
                 }
             }
         }

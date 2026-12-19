@@ -1,7 +1,7 @@
 /*
  *  PROJECT ToooT
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
- *  macOS 16 Tabbed Document Architecture.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
+ *  macOS 15+ Tabbed Document Architecture (minimum per Package.swift).
  */
 
 import SwiftUI
@@ -27,6 +27,11 @@ struct ProjectToooTApp: App {
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate(ignoringOtherApps: true)
         #endif
+        // ⌘K palette baseline: register the app-scope commands (the ones that
+        // route through NotificationCenter) once at launch so the palette is
+        // never empty. Session-scoped commands register later, per window,
+        // against the live PlaybackState/AudioHost/Timeline.
+        CommandRegistry.shared.registerDefaults()
     }
 
     var body: some Scene {
@@ -38,6 +43,11 @@ struct ProjectToooTApp: App {
                     if hotkeyHandler == nil {
                         hotkeyHandler = GlobalHotkeyHandler { Task { @MainActor in toggleRecording() } }
                     }
+                    // Materialize the built-in starter templates once so the
+                    // File ▸ "New Project from Template…" picker (and the JIT
+                    // shell's `template` command) always have .mad files to load.
+                    // Idempotent: skips templates already on disk.
+                    TemplateManager.materializeBuiltInsIfMissing()
                     #if os(macOS)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                         if let window = NSApplication.shared.windows.first(where: { $0.canBecomeMain }) {
@@ -62,108 +72,136 @@ struct ProjectToooTApp: App {
             ToolbarCommands()
             CommandGroup(replacing: .newItem) {
                 Button("New Tracker Document") {
-                    NotificationCenter.default.post(name: NSNotification.Name("NewTrackerDocument"), object: nil)
+                    postToActiveDocument("NewTrackerDocument")
                 }.keyboardShortcut("n", modifiers: .command)
                 Button("Open Document...") {
                     presentOpenDocumentPanel()
                 }.keyboardShortcut("o", modifiers: .command)
                 Divider()
+                // ⌘S — the handler lives in Timeline (one per open document
+                // window); it observes "SaveDocument" and runs the same
+                // NSSavePanel + MADWriter flow as the workspace toolbar's save
+                // icon. TrackerWorkspace and TrackerAppView are outside the
+                // session-ui edit scope, so the notification is the seam.
+                Button("Save") {
+                    postToActiveDocument("SaveDocument")
+                }.keyboardShortcut("s", modifiers: .command)
+                Button("New Project from Template…") {
+                    presentTemplatePicker()
+                }.keyboardShortcut("t", modifiers: [.command, .shift])
+                Divider()
                 Button("Export Master WAV…") {
-                    NotificationCenter.default.post(name: NSNotification.Name("ExportAudio"), object: nil)
+                    postToActiveDocument("ExportAudio")
                 }.keyboardShortcut("e", modifiers: .command)
                 Button("Export Stems…") {
-                    NotificationCenter.default.post(name: NSNotification.Name("ExportStems"), object: nil)
+                    postToActiveDocument("ExportStems")
                 }.keyboardShortcut("e", modifiers: [.command, .shift])
                 Button("Export DAW-Project…") {
-                    NotificationCenter.default.post(name: NSNotification.Name("ExportDAWProject"), object: nil)
+                    postToActiveDocument("ExportDAWProject")
                 }
             }
             CommandMenu("Tools") {
                 Button("Stem Separator (Demucs)…") {
-                    NotificationCenter.default.post(name: NSNotification.Name("RunStemSeparator"), object: nil)
+                    postToActiveDocument("RunStemSeparator")
                 }
                 Button("Generate MIDI (Transformer)…") {
-                    NotificationCenter.default.post(name: NSNotification.Name("RunMIDIGenerator"), object: nil)
+                    postToActiveDocument("RunMIDIGenerator")
                 }
                 Button("Frequency-Masking Analyzer") {
-                    NotificationCenter.default.post(name: NSNotification.Name("RunMaskingAnalyzer"), object: nil)
+                    postToActiveDocument("RunMaskingAnalyzer")
                 }
                 Divider()
                 Button("Toggle Stereo Wide") {
-                    NotificationCenter.default.post(name: NSNotification.Name("ToggleStereoWide"), object: nil)
+                    postToActiveDocument("ToggleStereoWide")
                 }
                 Button("Toggle Pro Reverb") {
-                    NotificationCenter.default.post(name: NSNotification.Name("ToggleReverb"), object: nil)
+                    postToActiveDocument("ToggleReverb")
+                }
+                Button("Toggle Master EQ") {
+                    postToActiveDocument("ToggleMasterEQ")
                 }
             }
             CommandGroup(replacing: .help) {
                 Button("ToooT Help") {
-                    NotificationCenter.default.post(name: NSNotification.Name("ShowHelp"), object: nil)
+                    postToActiveDocument("ShowHelp")
                 }.keyboardShortcut("?", modifiers: [.command])
                 Button("Keyboard Shortcuts") {
-                    NotificationCenter.default.post(name: NSNotification.Name("ShowHelp"), object: "keyboard")
+                    postToActiveDocument("ShowHelp", userInfo: ["helpTopic": "keyboard"])
                 }
                 Button("Troubleshooting") {
-                    NotificationCenter.default.post(name: NSNotification.Name("ShowHelp"), object: "troubleshooting")
+                    postToActiveDocument("ShowHelp", userInfo: ["helpTopic": "troubleshooting"])
                 }
             }
             CommandMenu("Filter Plugs") {
-                Button("Amplitude") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "amplitude") }
-                Button("Backwards") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "backwards") }
-                Button("Crop") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "crop") }
-                Button("Crossfade") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "crossfade") }
-                Button("Depth") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "depth") }
-                Button("Echo") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "echo") }
-                Button("Fade") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "fade") }
-                Button("Invert") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "invert") }
-                Button("Length") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "length") }
-                Button("Mix") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "mix") }
-                Button("Normalize") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "normalize") }
-                Button("Sampling Rate") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "samplingRate") }
-                Button("Silence") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "silence") }
-                Button("Smooth") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "smooth") }
-                Button("Tone Generator") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "toneGenerator") }
+                Button("Amplitude") { openPluginDialog("amplitude") }
+                Button("Backwards") { openPluginDialog("backwards") }
+                Button("Crop") { openPluginDialog("crop") }
+                Button("Crossfade") { openPluginDialog("crossfade") }
+                Button("Depth") { openPluginDialog("depth") }
+                Button("Echo") { openPluginDialog("echo") }
+                Button("Fade") { openPluginDialog("fade") }
+                Button("Invert") { openPluginDialog("invert") }
+                Button("Length") { openPluginDialog("length") }
+                Button("Mix") { openPluginDialog("mix") }
+                Button("Normalize") { openPluginDialog("normalize") }
+                Button("Sampling Rate") { openPluginDialog("samplingRate") }
+                Button("Silence") { openPluginDialog("silence") }
+                Button("Smooth") { openPluginDialog("smooth") }
+                Button("Tone Generator") { openPluginDialog("toneGenerator") }
             }
             CommandMenu("Digital Plugs") {
-                Button("Complex Fade") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "complexFade") }
-                Button("Fade Note") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "fadeNote") }
-                Button("Fade Volume") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "fadeVolume") }
-                Button("Note Translate") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "noteTranslate") }
-                Button("Propagate") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "propagate") }
-                Button("Revert") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "revert") }
+                Button("Complex Fade") { openPluginDialog("complexFade") }
+                Button("Fade Note") { openPluginDialog("fadeNote") }
+                Button("Fade Volume") { openPluginDialog("fadeVolume") }
+                Button("Note Translate") { openPluginDialog("noteTranslate") }
+                Button("Propagate") { openPluginDialog("propagate") }
+                Button("Revert") { openPluginDialog("revert") }
             }
             CommandMenu("I/O Plugs") {
-                Button("Import MIDI") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "importMIDI") }
-                Button("Import Classic App") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "importClassicApp") }
+                Button("Import MIDI") { openPluginDialog("importMIDI") }
+                Button("Import Classic App") { openPluginDialog("importClassicApp") }
                 Divider()
-                Button("AIFF Bridge") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "ioAIFF") }
-                Button("WAVE Bridge") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "ioWave") }
-                Button("FastTracker XI") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "ioXI") }
-                Button("Gravis PAT") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "ioPAT") }
-                Button("LegacyTracker MINs") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "ioMINs") }
-                Button("Sys7 Sound") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "ioSys7") }
-                Button("QuickTime") { NotificationCenter.default.post(name: NSNotification.Name("OpenPluginDialog"), object: "ioQuickTime") }
+                Button("AIFF Bridge") { openPluginDialog("ioAIFF") }
+                Button("WAVE Bridge") { openPluginDialog("ioWave") }
+                Button("FastTracker XI") { openPluginDialog("ioXI") }
+                Button("Gravis PAT") { openPluginDialog("ioPAT") }
+                // Label matches the ioMINs dialog's own title (PluginDialogs),
+                // so the menu and the dialog it opens carry one name.
+                Button("Load Sample (Audio File)") { openPluginDialog("ioMINs") }
+                Button("Sys7 Sound") { openPluginDialog("ioSys7") }
+                Button("QuickTime") { openPluginDialog("ioQuickTime") }
             }
+            // The Neural AI items route through the per-window convention
+            // (D-90): payload in userInfo, `object` = the active window's
+            // AudioHost.instanceID. TrackerUI's receiver turns the first
+            // three into the deterministic generators the app really has;
+            // the fourth posts straight to the CoreML transformer path.
             CommandMenu("Neural AI") {
                 Button("Bassline Suggestion") {
-                    NotificationCenter.default.post(name: NSNotification.Name("NeuralGenerate"), object: "bassline")
+                    postToActiveDocument("NeuralGenerate", userInfo: ["mode": "bassline"])
                 }.keyboardShortcut("1", modifiers: [.command, .shift])
-                Button("Harmony Analysis") {
-                    NotificationCenter.default.post(name: NSNotification.Name("NeuralGenerate"), object: "harmony")
+                Button("Harmony Progression (Markov)") {
+                    postToActiveDocument("NeuralGenerate", userInfo: ["mode": "harmony"])
                 }.keyboardShortcut("2", modifiers: [.command, .shift])
                 Button("Drum Re-Phase") {
-                    NotificationCenter.default.post(name: NSNotification.Name("NeuralGenerate"), object: "drums")
+                    postToActiveDocument("NeuralGenerate", userInfo: ["mode": "drums"])
                 }.keyboardShortcut("3", modifiers: [.command, .shift])
                 Button("Neural Pattern Gen") {
-                    NotificationCenter.default.post(name: NSNotification.Name("NeuralGenerate"), object: "lsystem")
+                    // The app's one real neural generator: Tools ▸ Generate
+                    // MIDI's CoreML transformer (receiver reports a missing
+                    // model instead of failing silently).
+                    postToActiveDocument("RunMIDIGenerator")
                 }.keyboardShortcut("4", modifiers: [.command, .shift])
             }
             CommandMenu("Transport") {
+                // No key equivalent on Play/Stop: a plain-Space menu shortcut
+                // captures spacebar in every text field, so transport stays on
+                // the button and the ⌘K palette.
                 Button("Play/Stop") {
-                    NotificationCenter.default.post(name: NSNotification.Name("TransportToggle"), object: nil)
-                }.keyboardShortcut(.space, modifiers: [])
+                    postToActiveDocument("TransportToggle")
+                }
                 Button("Stop") {
-                    NotificationCenter.default.post(name: NSNotification.Name("TransportStop"), object: nil)
+                    postToActiveDocument("TransportStop")
                 }.keyboardShortcut(".", modifiers: .command)
             }
         }
@@ -176,6 +214,33 @@ struct ProjectToooTApp: App {
         .windowResizability(.contentSize)
     }
     
+    // MARK: - Per-window command posting (D-90)
+
+    /// Posts a document-scoped command to the window the user is working in.
+    /// The menu bar has no SwiftUI window handle, so the target is resolved
+    /// through `WindowDocumentRegistry` (key window → AudioHost.instanceID,
+    /// registered by each document window's `WindowInstanceRegistrar`); with
+    /// no mapped window the post keeps `object: nil`, the legacy broadcast
+    /// every window answers (e.g. menu used with no document window open).
+    /// Payloads ride in `userInfo` so `object` stays free for the routing
+    /// token (D-90): `OpenPluginDialog` carries "pluginType", `ShowHelp`
+    /// carries "helpTopic", `LoadModFileURL` carries "url".
+    @MainActor
+    private func postToActiveDocument(_ name: String, userInfo: [String: Any] = [:]) {
+        NotificationCenter.default.post(
+            name: NSNotification.Name(name),
+            object: WindowDocumentRegistry.shared.keyWindowInstanceID(),
+            userInfo: userInfo
+        )
+    }
+
+    /// Posts `OpenPluginDialog` with the plugin id in `userInfo` under
+    /// "pluginType", routed to the active document window.
+    @MainActor
+    private func openPluginDialog(_ pluginType: String) {
+        postToActiveDocument("OpenPluginDialog", userInfo: ["pluginType": pluginType])
+    }
+
     // MARK: - Open Document
 
     /// File ▸ Open… handler. Shows an NSOpenPanel filtered to the formats
@@ -201,10 +266,33 @@ struct ProjectToooTApp: App {
             UTType(filenameExtension: "s3m")  ?? .data,
         ]
         if panel.runModal() == .OK, let url = panel.url {
-            NotificationCenter.default.post(
-                name: NSNotification.Name("LoadModFileURL"),
-                object: url
-            )
+            // D-90: the file goes to the active window only — the URL rides
+            // in userInfo, `object` carries the routing instance UUID.
+            postToActiveDocument("LoadModFileURL", userInfo: ["url": url])
+        }
+    }
+
+    // MARK: - New Project from Template
+
+    /// File ▸ New Project from Template… — surfaces the built-in starter
+    /// projects TemplateManager has materialized to disk, then posts the chosen
+    /// .mad on `LoadModFileURL`, the same path ⌘O and the JIT shell's
+    /// `template` command use.
+    @MainActor
+    private func presentTemplatePicker() {
+        TemplateManager.materializeBuiltInsIfMissing()
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.title = "New Project from Template"
+        panel.prompt = "Create"
+        panel.message = "Choose a starter template."
+        panel.directoryURL = TemplateManager.templateDirectory()
+        panel.allowedContentTypes = [UTType(filenameExtension: "mad") ?? .data]
+        if panel.runModal() == .OK, let url = panel.url {
+            // D-90: load into the active window only.
+            postToActiveDocument("LoadModFileURL", userInfo: ["url": url])
         }
     }
 

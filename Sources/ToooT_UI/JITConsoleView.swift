@@ -1,6 +1,6 @@
 /*
  *  PROJECT ToooT (ToooT_UI)
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
  *  ToooTShell JIT 3.0 — High-Performance DAW Scripting.
  */
 
@@ -25,6 +25,11 @@ public final class JITInterpreter: ObservableObject {
     /// Scoped scale for `quantize` / `note-in-scale` commands.
     public var activeScale: ScaleSet = .chromatic
     public var scaleRoot: Int = 60
+    /// Velocity written on every noteOn the shell generates. The engine reads
+    /// `value2 >= 0` as the voice velocity (0 produces a silent voice — only
+    /// `value2 < 0` means "instrument defaultVolume"), and TrackerEvent's
+    /// memberwise default is 0, so every generator MUST pass an explicit one.
+    public var defaultNoteVelocity: Float = 0.8
 
     public init(state: PlaybackState, timeline: Timeline?) {
         self.state = state
@@ -44,12 +49,34 @@ public final class JITInterpreter: ObservableObject {
             if line.isEmpty || line.hasPrefix("//") { i += 1; continue }
             if line.lowercased().hasPrefix("loop ") {
                 let tokens = line.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-                if tokens.count >= 2, let count = Int(resolve(tokens[1])) {
-                    var block = ""; var depth = 0; i += 1
-                    while i < lines.count {
-                        let l = lines[i]; if l.contains("{") { depth += 1 }; if l.contains("}") { if depth == 0 { break }; depth -= 1 }; block += l + "\n"; i += 1
+                if tokens.count >= 2, let count = Int(resolve(tokens[1])),
+                   let open = line.firstIndex(of: "{") {
+                    // Inline one-liner (`loop 4 { note 0 1 60 }`): scan to the
+                    // `}` that balances the opening brace — honouring nested
+                    // braces — and execute just that text as the body.
+                    var depth = 0; var close: String.Index? = nil
+                    var j = open
+                    while j < line.endIndex {
+                        if line[j] == "{" { depth += 1 }
+                        else if line[j] == "}" {
+                            depth -= 1
+                            if depth == 0 { close = j; break }
+                        }
+                        j = line.index(after: j)
                     }
-                    for _ in 0..<count { run(block) }
+                    if let close {
+                        // Run the brace body `count` times — the inline form
+                        // honours the loop count exactly like the block form.
+                        let body = String(line[line.index(after: open)..<close])
+                        for _ in 0..<max(0, count) { run(body) }
+                    } else {
+                        // Multi-line block: consume body lines up to a `}` line.
+                        var block = ""; var depth = 0; i += 1
+                        while i < lines.count {
+                            let l = lines[i]; if l.contains("{") { depth += 1 }; if l.contains("}") { if depth == 0 { break }; depth -= 1 }; block += l + "\n"; i += 1
+                        }
+                        for _ in 0..<max(0, count) { run(block) }
+                    }
                 }
             } else { executeLine(line) }
             i += 1
@@ -88,8 +115,17 @@ public final class JITInterpreter: ObservableObject {
         case "inst": handleInst(args)
         case "undo": state.undo(); refresh()
         case "redo": state.redo(); refresh()
-        case "play": NotificationCenter.default.post(name: NSNotification.Name("TransportToggle"), object: nil)
-        case "stop": NotificationCenter.default.post(name: NSNotification.Name("TransportStop"), object: nil)
+        // D-90: transport posts carry this window's AudioHost.instanceID so
+        // only this window's transport responds.
+        case "play": NotificationCenter.default.post(name: NSNotification.Name("TransportToggle"), object: host?.instanceID)
+        case "pause":
+            // Real pause — keeps the engine playhead (Timeline.pause), unlike
+            // `stop` which resets to row 0.
+            timeline?.pause()
+            appendOutput("Paused — resume keeps the playhead")
+        case "unpause", "resume":
+            timeline?.resume()
+        case "stop": NotificationCenter.default.post(name: NSNotification.Name("TransportStop"), object: host?.instanceID)
         case "status": printStatus()
         case "help", "?": printHelp()
         case "macro": handleMacro(trimmed)
@@ -193,7 +229,7 @@ public final class JITInterpreter: ObservableObject {
             guard let ch = args.first.flatMap({ Int($0) }) else { return }
             state.snapshotForUndo(label: "Quantize ch\(ch)")
             for r in 0..<64 {
-                let idx = (state.currentPattern * 64 + r) * kMaxChannels + (ch - 1)
+                guard let idx = slabIndex(row: r, ch: ch) else { continue }
                 let ev = state.sequencerData.events[idx]
                 guard ev.type == .noteOn, ev.value1 > 0 else { continue }
                 state.sequencerData.events[idx].value1 =
@@ -206,17 +242,22 @@ public final class JITInterpreter: ObservableObject {
             // `chord <row> <ch> <root-midi> <major|minor|maj7|...>`
             guard args.count >= 4, let row = Int(args[0]), let ch = Int(args[1]),
                   let root = Int(args[2]),
-                  let q = MusicTheory.ChordQuality(rawValue: args[3]) else { return }
+                  let q = MusicTheory.ChordQuality(rawValue: args[3]),
+                  let baseIdx = slabIndex(row: row, ch: ch) else { return }
             state.snapshotForUndo(label: "Chord")
             let notes = MusicTheory.chord(rootMIDI: root, quality: q)
             for (i, midi) in notes.enumerated() {
                 let targetCh = ch - 1 + i
-                guard targetCh < kMaxChannels else { break }
-                let idx = (state.currentPattern * 64 + row) * kMaxChannels + targetCh
-                state.sequencerData.events[idx] = TrackerEvent(
+                // Cap at the 255th (0-based) channel — the MAD channel-count
+                // header byte cannot express 256 channels.
+                guard targetCh < kMaxChannels - 1 else { break }
+                // Consecutive channels sit kMaxChannels apart in the slab,
+                // so each chord note offsets the validated base index.
+                state.sequencerData.events[baseIdx + i * kMaxChannels] = TrackerEvent(
                     type: .noteOn, channel: UInt8(targetCh),
                     instrument: UInt8(state.selectedInstrument),
-                    value1: midiToHz(Float(midi)))
+                    value1: midiToHz(Float(midi)),
+                    value2: defaultNoteVelocity)
             }
             refresh()
 
@@ -260,8 +301,36 @@ public final class JITInterpreter: ObservableObject {
                 .appendingPathComponent("tooot-talk-\(UUID().uuidString).wav")
             if ToooTTalk.renderToFile(text: text, at: url) != nil {
                 Task { @MainActor in
-                    try? await self.host?.trackerAU?.sampleBank.load(from: url, offset: 0)
-                    self.appendOutput("Rendered speech → inst \(instID)")
+                    do {
+                        // No explicit offset — load() reserves fresh dynamic
+                        // bank space (an explicit offset: 0 would overwrite
+                        // the first packed parser region). Capture the
+                        // SampleImport and wire the canonical region into the
+                        // instrument slot so the rendered speech is actually
+                        // playable, reporting the offset/length to the user.
+                        let engine = self.host?.trackerAU
+                        let imp = try await engine?.sampleBank.load(
+                            from: url, projectSampleRate: engine?.sampleRate)
+                        guard let imp else {
+                            self.appendOutput("sayrender: sample bank unavailable", isError: true)
+                            return
+                        }
+                        var inst = self.state.instruments[instID] ?? Instrument()
+                        inst.nameString = "Speech \(text.prefix(12))"
+                        // V4-4: the canonical PCM's storage rate rides the
+                        // region so dispatch triggers through the content-rate
+                        // basis (1× at note 60, note-transposed above it)
+                        // instead of the legacy raw-step fallback.
+                        inst.setSingleRegion(SampleRegion(offset: imp.offset, length: imp.frames,
+                                                          isStereo: imp.isStereo,
+                                                          naturalRateHz: imp.naturalRateHz))
+                        self.state.instruments[instID] = inst
+                        self.timeline?.publishSnapshot()
+                        self.state.textureInvalidationTrigger += 1
+                        self.appendOutput("Rendered speech → inst \(instID): region @ \(imp.offset), \(imp.frames) frames\(imp.isStereo ? " (stereo)" : "")")
+                    } catch {
+                        self.appendOutput("sayrender import failed: \(error.localizedDescription)", isError: true)
+                    }
                 }
             }
 
@@ -298,9 +367,18 @@ public final class JITInterpreter: ObservableObject {
             let dir = autosaveDir.deletingLastPathComponent()
                                  .appendingPathComponent("templates")
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let url = dir.appendingPathComponent("\(slug).mad")
+            // Same versioned filename materializeBuiltInsIfMissing writes —
+            // the unversioned <slug>.mad is retired (deleted) on the next
+            // launch once the current version exists.
+            let url = dir.appendingPathComponent(TemplateManager.builtInFilename(for: slug))
             TemplateManager.write(manifest, to: url)
-            NotificationCenter.default.post(name: NSNotification.Name("LoadModFileURL"), object: url)
+            // D-90: load into the shell's own window — payload in userInfo,
+            // `object` = this window's AudioHost.instanceID (nil = legacy
+            // broadcast when no host/window is wired up).
+            NotificationCenter.default.post(
+                name: NSNotification.Name("LoadModFileURL"),
+                object: host?.instanceID,
+                userInfo: ["url": url])
             appendOutput("Loaded template: \(manifest.title)")
 
         default: if let macro = macros[cmd] { run(macro) } else { appendOutput("Unknown command: \(cmd)", isError: true) }
@@ -310,7 +388,9 @@ public final class JITInterpreter: ObservableObject {
     private func handleBPM(_ args: [String]) { if args.count >= 1, let n = Int(args[0]) { timeline?.setBPM(n.clamped(to: 32...255)); refresh() } else { appendOutput("BPM: \(state.bpm)") } }
     private func handleVolume(_ args: [String]) { if args.count >= 1, let f = Double(args[0]) { state.masterVolume = f.clamped(to: 0...1); refresh() } }
     private func handleChannel(_ args: [String]) {
-        guard args.count >= 2, let ch = Int(args[0]), ch >= 1, ch <= kMaxChannels else { return }
+        // 1-based ch capped at 255: the MAD channel-count header byte stores
+        // at most 255, so channel 256 events could never survive a save.
+        guard args.count >= 2, let ch = Int(args[0]), ch >= 1, ch < kMaxChannels else { return }
         let sub = args[1].lowercased()
         if sub == "vol" && args.count >= 3 { state.setVolume(Float(args[2]) ?? 1.0, for: ch-1) }
         else if sub == "pan" && args.count >= 3 { state.setPan(Float(args[2]) ?? 0.5, for: ch-1) }
@@ -320,47 +400,68 @@ public final class JITInterpreter: ObservableObject {
         refresh()
     }
     private func handleEuclid(_ args: [String]) {
-        guard args.count >= 4, let ch = Int(args[0]), let p = Int(args[1]), let s = Int(args[2]), let n = Float(args[3]) else { return }
-        let pattern = EuclideanGenerator.generate(pulses: p, steps: s); state.snapshotForUndo()
+        // pulses/steps are bounded to the 64 written rows: generate() sizes an
+        // array from them, so raw shell input could trap (negative count) or
+        // allocate gigabytes; p > s already fills every step, so the cap
+        // preserves the output for every in-range step count.
+        guard args.count >= 4, let ch = Int(args[0]), ch >= 1, ch < kMaxChannels,
+              let p = Int(args[1]), p >= 0, let s = Int(args[2]), s >= 0,
+              let n = Float(args[3]) else { return }
+        let pattern = EuclideanGenerator.generate(pulses: min(p, 64), steps: min(s, 64)); state.snapshotForUndo(label: "Euclid ch\(ch)")
+        // D-54 reconciliation: value1 is MUSICAL Hz on every writer here —
+        // the `n > 127` branch stores the raw value as a frequency, which
+        // dispatch derives a note from and (on a region carrying
+        // `naturalRateHz`) transposes from the region's rootNote; the legacy
+        // raw-step read survives only on regions without the field.
         let freq = n <= 127 ? midiToHz(n) : n
-        for i in 0..<min(s, 64) { let idx = (state.currentPattern * 64 + i) * kMaxChannels + (ch-1); state.sequencerData.events[idx] = pattern[i] ? TrackerEvent(type: .noteOn, channel: UInt8(ch-1), instrument: UInt8(state.selectedInstrument), value1: freq) : .empty }
+        for i in 0..<min(s, 64) { guard let idx = slabIndex(row: i, ch: ch) else { continue }; state.sequencerData.events[idx] = pattern[i] ? TrackerEvent(type: .noteOn, channel: UInt8(ch-1), instrument: UInt8(state.selectedInstrument), value1: freq, value2: defaultNoteVelocity) : .empty }
         refresh()
     }
-    private func handleNote(_ args: [String]) { guard args.count >= 3, let row = Int(args[0]), let ch = Int(args[1]), let n = Float(args[2]) else { return }; state.snapshotForUndo(); let freq = n <= 127 ? midiToHz(n) : n; let idx = (state.currentPattern * 64 + row) * kMaxChannels + (ch-1); state.sequencerData.events[idx] = TrackerEvent(type: .noteOn, channel: UInt8(ch-1), instrument: UInt8(state.selectedInstrument), value1: freq); refresh() }
-    private func handleClear(_ args: [String]) { if args.isEmpty { consoleOutput = "" } else if args[0] == "ch" && args.count >= 2, let ch = Int(args[1]) { state.snapshotForUndo(); for r in 0..<64 { state.sequencerData.events[(state.currentPattern * 64 + r) * kMaxChannels + (ch-1)] = .empty }; refresh() } }
+    // Raw Hz (n > 127) rides value1 as musical Hz (see handleEuclid's D-54
+    // note): dispatch derives the note and transposes content-rate regions
+    // from rootNote; the legacy raw-step read survives only on regions
+    // without the field.
+    private func handleNote(_ args: [String]) { guard args.count >= 3, let row = Int(args[0]), let ch = Int(args[1]), let n = Float(args[2]), let idx = slabIndex(row: row, ch: ch) else { return }; state.snapshotForUndo(label: "Note ch\(ch)"); let freq = n <= 127 ? midiToHz(n) : n; state.sequencerData.events[idx] = TrackerEvent(type: .noteOn, channel: UInt8(ch-1), instrument: UInt8(state.selectedInstrument), value1: freq, value2: defaultNoteVelocity); refresh() }
+    private func handleClear(_ args: [String]) { if args.isEmpty { consoleOutput = "" } else if args[0] == "ch" && args.count >= 2, let ch = Int(args[1]) { state.snapshotForUndo(label: "Clear ch\(ch)"); for r in 0..<64 { if let idx = slabIndex(row: r, ch: ch) { state.sequencerData.events[idx] = .empty } }; refresh() } }
     private func handleTranspose(_ args: [String]) {
-        guard args.count >= 2, let ch = Int(args[0]), let semi = Float(args[1]) else { return }; state.snapshotForUndo()
-        for r in 0..<64 { let idx = (state.currentPattern * 64 + r) * kMaxChannels + (ch-1); if state.sequencerData.events[idx].type == .noteOn { let freq = state.sequencerData.events[idx].value1; let m = 12.0 * log2(Double(freq) / 440.0) + 69.0; state.sequencerData.events[idx].value1 = Float(440.0 * pow(2.0, (m + Double(semi) - 69.0) / 12.0)) } }
+        guard args.count >= 2, let ch = Int(args[0]), let semi = Float(args[1]) else { return }; state.snapshotForUndo(label: "Transpose ch\(ch)")
+        for r in 0..<64 { guard let idx = slabIndex(row: r, ch: ch) else { continue }; if state.sequencerData.events[idx].type == .noteOn { let freq = state.sequencerData.events[idx].value1; let m = 12.0 * log2(Double(freq) / 440.0) + 69.0; state.sequencerData.events[idx].value1 = Float(440.0 * pow(2.0, (m + Double(semi) - 69.0) / 12.0)) } }
         refresh()
     }
-    private func handleHumanize(_ args: [String]) { guard args.count >= 2, let ch = Int(args[0]), let amt = Float(args[1]) else { return }; state.snapshotForUndo(); for r in 0..<64 { let idx = (state.currentPattern * 64 + r) * kMaxChannels + (ch-1); if state.sequencerData.events[idx].type == .noteOn { state.sequencerData.events[idx].value2 = (state.sequencerData.events[idx].value2 + Float.random(in: -amt...amt)).clamped(to: 0.1...1.0) } }; refresh() }
-    private func handleEvolve(_ args: [String]) { guard args.count >= 2, let ch = Int(args[0]), let amt = Float(args[1]) else { return }; state.snapshotForUndo(); for r in 0..<64 { let idx = (state.currentPattern * 64 + r) * kMaxChannels + (ch-1); if state.sequencerData.events[idx].type == .noteOn && Float.random(in: 0...1) < amt { let m = 12.0 * log2(Double(state.sequencerData.events[idx].value1) / 440.0) + 69.0; state.sequencerData.events[idx].value1 = Float(440.0 * pow(2.0, (m + Double([-1,1].randomElement()!) - 69.0) / 12.0)) } }; refresh() }
-    private func handleShuffle(_ args: [String]) { guard args.count >= 1, let ch = Int(args[0]) else { return }; state.snapshotForUndo(); var chunk = [TrackerEvent](); for r in 0..<64 { chunk.append(state.sequencerData.events[(state.currentPattern * 64 + r) * kMaxChannels + (ch-1)]) }; chunk.shuffle(); for r in 0..<64 { state.sequencerData.events[(state.currentPattern * 64 + r) * kMaxChannels + (ch - 1)] = chunk[r] }; refresh() }
-    private func handleReverse(_ args: [String]) { guard args.count >= 1, let ch = Int(args[0]) else { return }; state.snapshotForUndo(); var chunk = [TrackerEvent](); for r in 0..<64 { chunk.append(state.sequencerData.events[(state.currentPattern * 64 + r) * kMaxChannels + (ch-1)]) }; chunk.reverse(); for r in 0..<64 { state.sequencerData.events[(state.currentPattern * 64 + r) * kMaxChannels + (ch - 1)] = chunk[r] }; refresh() }
+    private func handleHumanize(_ args: [String]) { guard args.count >= 2, let ch = Int(args[0]), let amt = Float(args[1]) else { return }; state.snapshotForUndo(label: "Humanize ch\(ch)"); for r in 0..<64 { guard let idx = slabIndex(row: r, ch: ch) else { continue }; if state.sequencerData.events[idx].type == .noteOn { state.sequencerData.events[idx].value2 = (state.sequencerData.events[idx].value2 + Float.random(in: -amt...amt)).clamped(to: 0.1...1.0) } }; refresh() }
+    private func handleEvolve(_ args: [String]) { guard args.count >= 2, let ch = Int(args[0]), let amt = Float(args[1]) else { return }; state.snapshotForUndo(label: "Evolve ch\(ch)"); for r in 0..<64 { guard let idx = slabIndex(row: r, ch: ch) else { continue }; if state.sequencerData.events[idx].type == .noteOn && Float.random(in: 0...1) < amt { let m = 12.0 * log2(Double(state.sequencerData.events[idx].value1) / 440.0) + 69.0; state.sequencerData.events[idx].value1 = Float(440.0 * pow(2.0, (m + Double([-1,1].randomElement()!) - 69.0) / 12.0)) } }; refresh() }
+    private func handleShuffle(_ args: [String]) { guard args.count >= 1, let ch = Int(args[0]) else { return }; state.snapshotForUndo(label: "Shuffle ch\(ch)"); var chunk = [TrackerEvent](); for r in 0..<64 { if let idx = slabIndex(row: r, ch: ch) { chunk.append(state.sequencerData.events[idx]) } }; chunk.shuffle(); for r in 0..<64 { guard let idx = slabIndex(row: r, ch: ch) else { continue }; state.sequencerData.events[idx] = chunk[r] }; refresh() }
+    private func handleReverse(_ args: [String]) { guard args.count >= 1, let ch = Int(args[0]) else { return }; state.snapshotForUndo(label: "Reverse ch\(ch)"); var chunk = [TrackerEvent](); for r in 0..<64 { if let idx = slabIndex(row: r, ch: ch) { chunk.append(state.sequencerData.events[idx]) } }; chunk.reverse(); for r in 0..<64 { guard let idx = slabIndex(row: r, ch: ch) else { continue }; state.sequencerData.events[idx] = chunk[r] }; refresh() }
     private func handleFill(_ args: [String]) {
         guard args.count >= 3, let ch = Int(args[0]), let n = Float(args[1]), let step = Int(args[2]), step > 0 else {
             appendOutput("Usage: fill <channel> <note/hz> <step> [rows]", isError: true); return
         }
         let totalRows = args.count >= 4 ? (Int(args[3]) ?? 64) : 64
-        state.snapshotForUndo()
+        state.snapshotForUndo(label: "Fill ch\(ch)")
+        // Raw Hz (n > 127) rides value1 as musical Hz (see handleEuclid's
+        // D-54 note): dispatch derives the note and transposes content-rate
+        // regions from rootNote; the legacy raw-step read survives only on
+        // regions without the field.
         let freq = n <= 127 ? midiToHz(n) : n
         for r in 0..<min(totalRows, 64) {
-            let idx = (state.currentPattern * 64 + r) * kMaxChannels + (ch - 1)
+            guard let idx = slabIndex(row: r, ch: ch) else { continue }
             if r % step == 0 {
-                state.sequencerData.events[idx] = TrackerEvent(type: .noteOn, channel: UInt8(ch-1), instrument: UInt8(state.selectedInstrument), value1: freq)
+                state.sequencerData.events[idx] = TrackerEvent(type: .noteOn, channel: UInt8(ch-1), instrument: UInt8(state.selectedInstrument), value1: freq, value2: defaultNoteVelocity)
             } else {
                 state.sequencerData.events[idx] = .empty
             }
         }
-        appendOutput("Filled ch \(ch) with note \(Int(n)) every \(step) rows.")
+        // Print the raw parsed value — Int(n) would trap for out-of-range or
+        // infinite input (the write path itself is finite-guarded downstream).
+        appendOutput("Filled ch \(ch) with note \(n) every \(step) rows.")
         refresh()
     }
     private func handleCopy(_ args: [String]) {
         guard args.count >= 2, let src = Int(args[0]), let dst = Int(args[1]) else { appendOutput("Usage: copy <src_ch> <dest_ch>", isError: true); return }
-        state.snapshotForUndo()
+        state.snapshotForUndo(label: "Copy ch\(src) to ch\(dst)")
         for r in 0..<64 {
-            let srcIdx = (state.currentPattern * 64 + r) * kMaxChannels + (src - 1)
-            let dstIdx = (state.currentPattern * 64 + r) * kMaxChannels + (dst - 1)
+            guard let srcIdx = slabIndex(row: r, ch: src),
+                  let dstIdx = slabIndex(row: r, ch: dst) else { continue }
             state.sequencerData.events[dstIdx] = state.sequencerData.events[srcIdx]
         }
         appendOutput("Copied ch \(src) to ch \(dst)")
@@ -370,12 +471,12 @@ public final class JITInterpreter: ObservableObject {
         guard args.count >= 4, let ch = Int(args[0]), let base = Float(args[1]), let step = Int(args[2]), step > 0 else { appendOutput("Usage: arp <ch> <base> <step> <semi...>", isError: true); return }
         let semis = args.dropFirst(3).compactMap { Float($0) }
         guard !semis.isEmpty else { return }
-        state.snapshotForUndo()
+        state.snapshotForUndo(label: "Arp ch\(ch)")
         var semiIdx = 0
         for r in stride(from: 0, to: 64, by: step) {
-            let idx = (state.currentPattern * 64 + r) * kMaxChannels + (ch - 1)
+            guard let idx = slabIndex(row: r, ch: ch) else { continue }
             let freq = midiToHz(base + semis[semiIdx])
-            state.sequencerData.events[idx] = TrackerEvent(type: .noteOn, channel: UInt8(ch-1), instrument: UInt8(state.selectedInstrument), value1: freq)
+            state.sequencerData.events[idx] = TrackerEvent(type: .noteOn, channel: UInt8(ch-1), instrument: UInt8(state.selectedInstrument), value1: freq, value2: defaultNoteVelocity)
             semiIdx = (semiIdx + 1) % semis.count
         }
         appendOutput("Arp generated on ch \(ch)")
@@ -384,9 +485,9 @@ public final class JITInterpreter: ObservableObject {
     private func handleFade(_ args: [String]) {
         guard args.count >= 2, let ch = Int(args[0]) else { appendOutput("Usage: fade <ch> <in|out>", isError: true); return }
         let type = args[1].lowercased()
-        state.snapshotForUndo()
+        state.snapshotForUndo(label: "Fade \(type) ch\(ch)")
         for r in 0..<64 {
-            let idx = (state.currentPattern * 64 + r) * kMaxChannels + (ch - 1)
+            guard let idx = slabIndex(row: r, ch: ch) else { continue }
             if state.sequencerData.events[idx].type == .noteOn {
                 let vol = type == "in" ? Float(r) / 63.0 : 1.0 - (Float(r) / 63.0)
                 state.sequencerData.events[idx].value2 = max(0.1, vol)
@@ -404,16 +505,103 @@ public final class JITInterpreter: ObservableObject {
             appendOutput("Inst \(id) renamed")
         }
     }
+    // Raw Hz (v > 127) rides value1 as musical Hz (see handleEuclid's D-54
+    // note): dispatch derives the note and transposes content-rate regions
+    // from rootNote; the legacy raw-step read survives only on regions
+    // without the field.
     private func handleTidal(_ args: [String], raw: String) {
-        guard args.count >= 1, let ch = Int(args[0]) else { return }; guard let first = raw.firstIndex(of: "\""), let last = raw.lastIndex(of: "\"") else { return }; let pattern = String(raw[raw.index(after: first)..<last]); let steps = pattern.components(separatedBy: .whitespaces).filter { !$0.isEmpty }; state.snapshotForUndo()
-        for r in 0..<64 { state.sequencerData.events[(state.currentPattern * 64 + r) * kMaxChannels + ch-1] = .empty }; let rowStep = 64.0 / Double(steps.count)
-        for (i, s) in steps.enumerated() { if s == "~" { continue }; let row = Int(round(Double(i) * rowStep)); if row >= 64 { continue }; var f: Float = 0; switch s.lowercased() { case "bd": f = midiToHz(36); case "sn": f = midiToHz(38); case "hh": f = midiToHz(42); default: if let v = Float(s) { f = v <= 127 ? midiToHz(v) : v } else { continue } }; state.sequencerData.events[(state.currentPattern * 64 + row) * kMaxChannels + ch-1] = TrackerEvent(type: .noteOn, channel: UInt8(ch-1), instrument: UInt8(state.selectedInstrument), value1: f) }
+        guard args.count >= 1, let ch = Int(args[0]) else { return }; guard let first = raw.firstIndex(of: "\""), let last = raw.lastIndex(of: "\"") else { return }; let pattern = String(raw[raw.index(after: first)..<last]); let steps = pattern.components(separatedBy: .whitespaces).filter { !$0.isEmpty }; guard !steps.isEmpty else { return }; state.snapshotForUndo(label: "Tidal ch\(ch)")
+        for r in 0..<64 { if let idx = slabIndex(row: r, ch: ch) { state.sequencerData.events[idx] = .empty } }; let rowStep = 64.0 / Double(steps.count)
+        for (i, s) in steps.enumerated() { if s == "~" { continue }; let row = Int(round(Double(i) * rowStep)); guard let idx = slabIndex(row: row, ch: ch) else { continue }; var f: Float = 0; switch s.lowercased() { case "bd": f = midiToHz(36); case "sn": f = midiToHz(38); case "hh": f = midiToHz(42); default: if let v = Float(s) { f = v <= 127 ? midiToHz(v) : v } else { continue } }; state.sequencerData.events[idx] = TrackerEvent(type: .noteOn, channel: UInt8(ch-1), instrument: UInt8(state.selectedInstrument), value1: f, value2: defaultNoteVelocity) }
         refresh()
     }
     private func handleMacro(_ raw: String) { let parts = raw.components(separatedBy: "="); if parts.count >= 2 { let name = parts[0].replacingOccurrences(of: "macro ", with: "", options: .caseInsensitive).trimmingCharacters(in: .whitespaces).lowercased(); macros[name] = parts.dropFirst().joined(separator: "=").replacingOccurrences(of: ";", with: "\n"); appendOutput("Macro '\(name)' defined.") } }
     private func resolve(_ token: String) -> String { if token.hasPrefix("$"), let val = variables[token] { return "\(val)" }; return token }
-    private func evaluate(_ expr: String) -> Double? { var processed = expr; for (key, val) in variables { processed = processed.replacingOccurrences(of: key, with: "\(val)") }; let expression = NSExpression(format: processed); return expression.expressionValue(with: nil, context: nil) as? Double }
+    private func evaluate(_ expr: String) -> Double? {
+        var processed = expr
+        for (key, val) in variables { processed = processed.replacingOccurrences(of: key, with: "\(val)") }
+        // NSExpression(format:) raises an uncatchable Obj-C exception on a
+        // malformed string (and on any %-containing expression), so every
+        // candidate is first validated as plain arithmetic (numbers,
+        // + − * / ^, balanced parentheses) — anything else evaluates to nil
+        // instead of crashing the app.
+        guard Self.isValidArithmetic(processed) else { return nil }
+        let expression = NSExpression(format: processed)
+        return expression.expressionValue(with: nil, context: nil) as? Double
+    }
+    /// True when `s` is a well-formed arithmetic expression over ASCII decimal
+    /// numbers (optionally with `e`/`E` exponents, since substituted variable
+    /// values print as e.g. `1e-05`; a decimal point must be followed by at
+    /// least one digit), the operators `+ - * / ^` and balanced parentheses:
+    /// operands and operators strictly alternate and the string never ends
+    /// mid-expression. `%` is never accepted — NSExpression's parser aborts
+    /// on any %-containing format string.
+    private static func isValidArithmetic(_ s: String) -> Bool {
+        func isDigit(_ c: Character) -> Bool { c.isNumber && c.isASCII }
+        var depth = 0
+        var expectOperand = true
+        var i = s.startIndex
+        func skipSpaces() { while i < s.endIndex, s[i] == " " || s[i] == "\t" { i = s.index(after: i) } }
+        while i < s.endIndex {
+            skipSpaces()
+            guard i < s.endIndex else { break }
+            if expectOperand {
+                if s[i] == "(" { depth += 1; i = s.index(after: i) }
+                else if s[i] == "+" || s[i] == "-" {
+                    // Unary sign — never doubled (`--5` would still throw in
+                    // NSExpression's parser).
+                    i = s.index(after: i)
+                    skipSpaces()
+                    if i < s.endIndex, s[i] == "+" || s[i] == "-" { return false }
+                }
+                else if isDigit(s[i]) {
+                    var sawDot = false
+                    var digitsAfterDot = 0
+                    while i < s.endIndex, isDigit(s[i]) || s[i] == "." {
+                        if s[i] == "." {
+                            guard !sawDot else { return false }   // one point per number
+                            sawDot = true
+                        } else if sawDot {
+                            digitsAfterDot += 1
+                        }
+                        i = s.index(after: i)
+                    }
+                    // A bare trailing point (`5.`) throws in NSExpression's
+                    // parser — at least one fractional digit is required.
+                    guard !sawDot || digitsAfterDot > 0 else { return false }
+                    if i < s.endIndex, s[i] == "e" || s[i] == "E" {
+                        i = s.index(after: i)
+                        if i < s.endIndex, s[i] == "+" || s[i] == "-" { i = s.index(after: i) }
+                        guard i < s.endIndex, isDigit(s[i]) else { return false }
+                        while i < s.endIndex, isDigit(s[i]) { i = s.index(after: i) }
+                    }
+                    expectOperand = false
+                }
+                else { return false }
+            } else {
+                if s[i] == ")" { depth -= 1; guard depth >= 0 else { return false }; i = s.index(after: i) }
+                else if s[i] == "+" || s[i] == "-" || s[i] == "*" || s[i] == "/" || s[i] == "^" {
+                    expectOperand = true; i = s.index(after: i)
+                }
+                else { return false }
+            }
+        }
+        return !expectOperand && depth == 0
+    }
     private func refresh() { state.textureInvalidationTrigger += 1; timeline?.publishSnapshot() }
+    /// Event-slab index for (`row`, `ch`) on the live pattern, or nil when any
+    /// component falls outside the kMaxChannels × 64 × 100 slab. Shell
+    /// arguments are user input that feeds a raw pointer offset into that
+    /// slab, so every sequencer read and write resolves through this guard —
+    /// a nil result drops the command instead of corrupting neighbouring
+    /// patterns or memory past the allocation.
+    private func slabIndex(row: Int, ch: Int) -> Int? {
+        // ch caps at 255 (1-based) — the MAD channel-count header byte stores
+        // at most 255, so channel 256 events could never survive a save.
+        guard state.currentPattern >= 0, state.currentPattern < 100,
+              row >= 0, row < 64, ch >= 1, ch < kMaxChannels else { return nil }
+        return (state.currentPattern * 64 + row) * kMaxChannels + (ch - 1)
+    }
     private func midiToHz(_ m: Float) -> Float { Float(440.0 * pow(2.0, (Double(m) - 69.0) / 12.0)) }
     private func printStatus() { appendOutput("── Engine Status ──\nBPM: \(state.bpm) | Voices: \(state.activeVoices)\nVolume: \(Int(state.masterVolume*100))% | Peak: \(String(format: "%.2f", state.peakLevel))\n───────────────────") }
     private func printHelp() { 
@@ -448,6 +636,7 @@ public final class JITInterpreter: ObservableObject {
         inst <id> name <str>      : Rename instrument
         bpm <n> / volume <n>      : Master transport config
         play / stop / undo / redo : Transport controls
+        pause / resume            : Pause keeps the playhead; stop resets to row 0
         panic                     : MIDI panic — all notes off
 
         [ PROJECT & I/O ]

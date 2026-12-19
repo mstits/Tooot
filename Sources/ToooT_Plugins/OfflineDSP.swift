@@ -1,6 +1,6 @@
 /*
  *  PROJECT ToooT (ToooT_Plugins)
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
  *  GPU-Accelerated & Accelerate Sample Modifiers.
  */
 
@@ -205,16 +205,22 @@ public enum OfflineDSP {
         bank.overwriteRegion(offset: highOffset, data: temp)
     }
 
-    public static func generateHarmonicSample(bank: UnifiedSampleBank, offset: Int, length: Int, baseFreq: Float) {
+    /// Generates a 5-harmonic additive tone. `sampleRate` defaults to 44100
+    /// ONLY because a caller outside this package (TrackerWorkspace's spectral
+    /// generator) still relies on it — the default bakes a wrong harmonic
+    /// spacing into every tone generated at any other rate (D-67). Pass the
+    /// project's real rate; the default should be removed once that caller
+    /// threads it through.
+    public static func generateHarmonicSample(bank: UnifiedSampleBank, offset: Int, length: Int, baseFreq: Float, sampleRate: Double = 44100) {
         let ptr = bank.samplePointer.advanced(by: offset)
         let n = vDSP_Length(length)
         vDSP_vclr(ptr, 1, n)
-        
+
         for harm in 1...5 {
             let freq = baseFreq * Float(harm)
             let amp = 1.0 / Float(harm)
             var phaseStart: Float = 0.0
-            var phaseStep: Float = 2.0 * .pi * freq / 44100.0
+            var phaseStep: Float = 2.0 * .pi * freq / Float(sampleRate)
             var temp = [Float](repeating: 0, count: length)
             vDSP_vramp(&phaseStart, &phaseStep, &temp, 1, n)
             var len = Int32(length)
@@ -263,6 +269,21 @@ public enum OfflineDSP {
         vDSP_vmul(ptr, 1, &ramp, 1, ptr, 1, vDSP_Length(count))
     }
 
+    /// Echo with the delay expressed in MILLISECONDS at `sampleRate` — the
+    /// rate-aware entry point (D-67): the ms→samples conversion happens here
+    /// against the rate the caller passes instead of a baked-in 44.1 kHz.
+    /// Callers that know the project rate (e.g. the plugin dialogs, via the
+    /// engine's sample rate) must use this form.
+    public static func echo(bank: UnifiedSampleBank, offset: Int, length: Int,
+                            delayMs: Float, sampleRate: Double, feedback: Float) {
+        echo(bank: bank, offset: offset, length: length,
+             delaySamples: Int((delayMs / 1000.0) * sampleRate), feedback: feedback)
+    }
+
+    /// Echo with a pre-converted delay in samples. Kept for callers that
+    /// cannot be changed yet; converting ms→samples at the call site with a
+    /// hardcoded rate is exactly the D-67 defect, so new callers should use
+    /// the `delayMs:sampleRate:` form above.
     public static func echo(bank: UnifiedSampleBank, offset: Int, length: Int, delaySamples: Int, feedback: Float) {
         guard let (ptr, count) = getSampleBuffer(bank: bank, offset: offset, length: length), delaySamples < count else { return }
         for i in delaySamples..<count { ptr[i] += ptr[i - delaySamples] * feedback }
@@ -270,10 +291,31 @@ public enum OfflineDSP {
 
     public static func smooth(bank: UnifiedSampleBank, offset: Int, length: Int) {
         guard let (ptr, count) = getSampleBuffer(bank: bank, offset: offset, length: length) else { return }
-        var filter: [Float] = [0.2, 0.2, 0.2, 0.2, 0.2]
-        var temp = [Float](repeating: 0, count: count)
-        vDSP_conv(ptr, 1, &filter, 1, &temp, 1, vDSP_Length(count), vDSP_Length(filter.count))
-        _ = temp.withUnsafeBufferPointer { buf in memcpy(ptr, buf.baseAddress!, count * MemoryLayout<Float>.size) }
+        // Shorter than the 5-tap window: nothing to smooth.
+        guard count >= 5 else { return }
+
+        // vDSP_conv contract (IA = IB = IC = 1):
+        //   C[i] = Σ_m B[m] · A[i + (M−1−m)]
+        // i.e. the kernel is consumed in REVERSE order and A must supply
+        // N + M − 1 valid elements. The old call passed N = count with a 5-tap
+        // kernel — reading 4 floats past the region end — and left the output
+        // aligned 2 samples off (a centered 5-tap window ending at A[i+4] is
+        // centered on i+2, but the result was written from i).
+        //
+        // Correct usage: N = count − 4 outputs, so the last window is
+        // [count−5, count−1]; then write back centered (window [i, i+4] →
+        // sample i+2) with edge replication at both ends.
+        var filter: [Float] = [0.2, 0.2, 0.2, 0.2, 0.2]   // symmetric: reversal is a no-op
+        let nOut = count - 4
+        var temp = [Float](repeating: 0, count: nOut)
+        vDSP_conv(ptr, 1, &filter, 1, &temp, 1, vDSP_Length(nOut), vDSP_Length(filter.count))
+
+        ptr[0] = temp[0]
+        ptr[1] = temp[0]
+        _ = temp.withUnsafeBufferPointer { buf in
+            memcpy(ptr + 2, buf.baseAddress!, nOut * MemoryLayout<Float>.size)
+        }
+        for i in (2 + nOut)..<count { ptr[i] = temp[nOut - 1] }
     }
 
     public static func depth(bank: UnifiedSampleBank, offset: Int, length: Int, bits: Int) {
@@ -303,11 +345,25 @@ public enum OfflineDSP {
     }
 
     public static func crossfade(bank: UnifiedSampleBank, offset: Int, length: Int, loopStart: Int, loopLength: Int) {
-        guard let (ptr, _) = getSampleBuffer(bank: bank, offset: offset, length: length), loopLength > 100 else { return }
+        guard let (ptr, count) = getSampleBuffer(bank: bank, offset: offset, length: length) else { return }
+        // The loop must sit inside the region — shell-supplied loop points
+        // would otherwise index past the allocation.
+        guard loopStart >= 0, loopStart + loopLength <= count else { return }
+        guard loopLength > 100 else { return }
         let fadeLen = min(loopLength / 2, 1000)
+        guard loopLength > fadeLen else { return }
+        // Blend written over the loop TAIL: the last fadeLen samples of the
+        // loop crossfade into the loop's first fadeLen samples (alpha 0→1),
+        // so playback wraps from tail to head without a discontinuity. The
+        // head stays unmodified — it is the material the tail fades toward.
+        // Head and tail spans are disjoint (fadeLen ≤ loopLength/2), so the
+        // head reads are never polluted by the tail writes.
+        let loopEnd = loopStart + loopLength
         for i in 0..<fadeLen {
             let alpha = Float(i) / Float(fadeLen)
-            ptr[loopStart + i] = (ptr[loopStart + i] * alpha) + (ptr[loopStart + loopLength - fadeLen + i] * (1.0 - alpha))
+            let head = ptr[loopStart + i]
+            let tail = loopEnd - fadeLen + i
+            ptr[tail] = ptr[tail] * (1.0 - alpha) + head * alpha
         }
     }
 
@@ -318,23 +374,72 @@ public enum OfflineDSP {
         vDSP_vsmsma(ptr1, 1, &r1, ptr2, 1, &r2, ptr1, 1, vDSP_Length(count1))
     }
 
-    public static func resample(bank: UnifiedSampleBank, offset: Int, length: Int, factor: Float) -> Int {
-        guard factor > 0, let (ptr, count) = getSampleBuffer(bank: bank, offset: offset, length: length) else { return length }
+    /// Linear-interpolation resample of `count` samples by `factor`
+    /// (newCount = count / factor). Shared tail of `resample` so both the
+    /// raw and the anti-alias-filtered paths reuse the identical arithmetic.
+    private static func linearResample(src: UnsafePointer<Float>, count: Int, factor: Float) -> [Float] {
         // vDSP_vlint requires all indices to be in [0, count-2].
         // With ramp = i * factor, the last index is (newCount-1) * factor.
         // We cap newCount so the last index stays ≤ count - 2.
         let maxNewCount = count > 1 ? Int(Float(count - 1) / factor) : 1
         let newCount = max(1, min(maxNewCount, Int(Float(count) / factor)))
-        // Build a floating-point index ramp, then interpolate the source in one SIMD call.
         var rampStart: Float = 0.0
         var rampStep:  Float = factor
         var indices = [Float](repeating: 0, count: newCount)
         vDSP_vramp(&rampStart, &rampStep, &indices, 1, vDSP_Length(newCount))
         var temp = [Float](repeating: 0, count: newCount)
-        vDSP_vlint(ptr, &indices, 1, &temp, 1, vDSP_Length(newCount), vDSP_Length(count))
+        vDSP_vlint(src, &indices, 1, &temp, 1, vDSP_Length(newCount), vDSP_Length(count))
+        return temp
+    }
+
+    public static func resample(bank: UnifiedSampleBank, offset: Int, length: Int, factor: Float) -> Int {
+        guard factor > 0, let (ptr, count) = getSampleBuffer(bank: bank, offset: offset, length: length) else { return length }
+
+        var temp: [Float]
+        if factor > 1.0 {
+            // Decimation: linear interpolation alone reads only the two samples
+            // bracketing each output index, so every harmonic above the OUTPUT
+            // Nyquist folds back into the band (aliasing). Pre-filter with a
+            // windowed-sinc lowpass at 0.45/factor of the INPUT Nyquist
+            // (65 taps, Blackman window, DC-normalized), edge-clamped. This is
+            // a deliberate simplicity-for-quality trade for an offline tool; a
+            // proper polyphase decimator would do the same job in ~1/8 the
+            // multiplies. (Upsampling, factor < 1, needs no filter.)
+            let cutoff = 0.45 / Double(factor)
+            let taps = 65
+            let center = taps / 2
+            var kernel = [Float](repeating: 0, count: taps)
+            var kSum: Double = 0
+            for i in 0..<taps {
+                let x = Double(i - center)
+                let s = x == 0 ? 1.0 : sin(.pi * 2.0 * cutoff * x) / (.pi * 2.0 * cutoff * x)
+                let w = 0.42 - 0.5 * cos(2 * .pi * Double(i) / Double(taps - 1))
+                        + 0.08 * cos(4 * .pi * Double(i) / Double(taps - 1))
+                kernel[i] = Float(2.0 * cutoff * s * w)
+                kSum += Double(kernel[i])
+            }
+            if kSum > 0 { for i in 0..<taps { kernel[i] /= Float(kSum) } }
+
+            var filtered = [Float](repeating: 0, count: count)
+            for i in 0..<count {
+                var acc: Float = 0
+                let lo = max(0, i - center)
+                let hi = min(count - 1, i + center)
+                for k in lo...hi {
+                    acc += kernel[k - i + center] * ptr[k]
+                }
+                filtered[i] = acc
+            }
+            temp = filtered.withUnsafeBufferPointer { buf in
+                linearResample(src: buf.baseAddress!, count: count, factor: factor)
+            }
+        } else {
+            temp = linearResample(src: ptr, count: count, factor: factor)
+        }
+
         vDSP_vclr(ptr, 1, vDSP_Length(count))
         bank.overwriteRegion(offset: offset, data: temp)
-        return newCount
+        return temp.count
     }
 
     /// SOLA (Synchronous Overlap-Add) time-stretch. Preserves pitch.
@@ -379,15 +484,28 @@ public enum OfflineDSP {
         output.withUnsafeMutableBufferPointer { outBuf in
             let outPtr = outBuf.baseAddress!
             while srcPos + windowSize + maxSearch < count && dstPos + windowSize < newCount {
-                // Autocorrelation search for the best seam offset within [0, maxSearch).
+                // Seam search: NORMALIZED cross-correlation over [0, maxSearch).
+                // Raw dot products bias the seam toward loud passages — a high-
+                // energy candidate wins regardless of waveform alignment. NCC
+                // divides out both segment energies (∈ [−1, 1]), so alignment
+                // quality alone decides.
+                var eOut: Float = 0
+                vDSP_dotpr(outPtr.advanced(by: dstPos), 1,
+                           outPtr.advanced(by: dstPos), 1,
+                           &eOut, vDSP_Length(overlap))
+                let eOutFloor = max(eOut, 1e-12)
                 var bestOffset = 0
-                var bestCorr: Float = -Float.infinity
+                var bestCorr: Float = -1.1
                 for k in 0..<maxSearch {
                     var corr: Float = 0
-                    vDSP_dotpr(src.advanced(by: srcPos + k), 1,
-                               outPtr.advanced(by: dstPos), 1,
+                    var eSrc: Float = 0
+                    let a = src.advanced(by: srcPos + k)
+                    vDSP_dotpr(a, 1, outPtr.advanced(by: dstPos), 1,
                                &corr, vDSP_Length(overlap))
-                    if corr > bestCorr { bestCorr = corr; bestOffset = k }
+                    vDSP_dotpr(a, 1, a, 1, &eSrc, vDSP_Length(overlap))
+                    let denom = sqrtf(max(eSrc, 1e-12) * eOutFloor)
+                    let ncorr = corr / denom
+                    if ncorr > bestCorr { bestCorr = ncorr; bestOffset = k }
                 }
                 let seamSrc = srcPos + bestOffset
 
@@ -433,16 +551,23 @@ public enum OfflineDSP {
         return resample(bank: bank, offset: offset, length: stretched, factor: ratio)
     }
 
-    public static func generateTone(bank: UnifiedSampleBank, offset: Int, length: Int, frequency: Float, type: WaveType) {
+    /// Generates `length` samples of a test oscillator.
+    /// `sampleRate` defaults to 44100 ONLY because a caller outside this
+    /// package (the ToneGenerator dialog) still relies on it — at any other
+    /// rate the default bakes a wrong pitch into the generated waveform
+    /// (D-67). Pass the project's real rate; the default should be removed
+    /// once that caller threads it through.
+    public static func generateTone(bank: UnifiedSampleBank, offset: Int, length: Int, frequency: Float, type: WaveType, sampleRate: Double = 44100) {
         let ptr    = bank.samplePointer.advanced(by: offset)
         let n      = vDSP_Length(length)
+        let srF    = Float(sampleRate)
 
         switch type {
         case .sine:
             // vDSP_vrampmul generates a phase ramp, vvsincosf computes sin/cos in batch.
             // Phase at sample i = 2π × frequency × i / sampleRate
             var phaseStart: Float = 0.0
-            var phaseStep:  Float = 2.0 * .pi * frequency / 44100.0
+            var phaseStep:  Float = 2.0 * .pi * frequency / srF
             // vDSP_vramp: ptr[i] = phaseStart + i * phaseStep
             vDSP_vramp(&phaseStart, &phaseStep, ptr, 1, n)
             // vvsinf: ptr[i] = sinf(ptr[i])  — vectorized via libm
@@ -452,7 +577,7 @@ public enum OfflineDSP {
         case .square:
             // Generate sine then threshold — two SIMD passes.
             var phaseStart: Float = 0.0
-            var phaseStep:  Float = 2.0 * .pi * frequency / 44100.0
+            var phaseStep:  Float = 2.0 * .pi * frequency / srF
             vDSP_vramp(&phaseStart, &phaseStep, ptr, 1, n)
             var len = Int32(length)
             vvsinf(ptr, ptr, &len)
@@ -462,14 +587,14 @@ public enum OfflineDSP {
 
         case .saw:
             // Sawtooth: 2*(t*f - floor(0.5 + t*f)) = 2*fract(t*f + 0.5) - 1
-            var phaseStart: Float = 0.5 * frequency / 44100.0
-            var phaseStep:  Float = frequency / 44100.0
+            var phaseStart: Float = 0.5 * frequency / srF
+            var phaseStep:  Float = frequency / srF
             vDSP_vramp(&phaseStart, &phaseStep, ptr, 1, n)
             var len = Int32(length)
             vvfloorf(ptr, ptr, &len)      // floor the ramp
             // saw = 2*(original_ramp - floor) - 1: rebuild ramp and subtract
-            var rampStart: Float = 0.5 * frequency / 44100.0
-            var rampStep:  Float = frequency / 44100.0
+            var rampStart: Float = 0.5 * frequency / srF
+            var rampStep:  Float = frequency / srF
             var temp = [Float](repeating: 0, count: length)
             vDSP_vramp(&rampStart, &rampStep, &temp, 1, n)
             vDSP_vsub(ptr, 1, &temp, 1, ptr, 1, n)   // fract part
@@ -478,13 +603,13 @@ public enum OfflineDSP {
 
         case .triangle:
             // Triangle: 2*|2*fract(f*t+0.25) - 1| - 1
-            var phaseStart: Float = 0.25 * frequency / 44100.0
-            var phaseStep:  Float = frequency / 44100.0
+            var phaseStart: Float = 0.25 * frequency / srF
+            var phaseStep:  Float = frequency / srF
             vDSP_vramp(&phaseStart, &phaseStep, ptr, 1, n)
             var len = Int32(length)
             vvfloorf(ptr, ptr, &len)
-            var rampStart: Float = 0.25 * frequency / 44100.0
-            var rampStep:  Float = frequency / 44100.0
+            var rampStart: Float = 0.25 * frequency / srF
+            var rampStep:  Float = frequency / srF
             var temp = [Float](repeating: 0, count: length)
             vDSP_vramp(&rampStart, &rampStep, &temp, 1, n)
             vDSP_vsub(ptr, 1, &temp, 1, ptr, 1, n)

@@ -25,7 +25,7 @@ I've been writing a free, open-source DAW for macOS called **ToooT**. The short 
 
 **Project export** includes per-channel stems + master bounce + mastered-export (with the LUFS normalize chain above).
 
-MIT-licensed, MacOS-native (14+), Apple Silicon. Source at https://github.com/mstits/Tooot.
+MIT-licensed, MacOS-native (15+, per Package.swift), Apple Silicon. Source at https://github.com/mstits/Tooot.
 
 Happy to answer questions about the DSP internals — the K-weighting filter derivation was fun to get right.
 

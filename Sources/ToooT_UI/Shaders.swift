@@ -1,7 +1,6 @@
 /*
- *  NextGenTracker (LegacyTracker 2026)
- *  Copyright (c) 2026. All rights reserved.
- *  Transitioning legacy tracker logic to Swift 6.
+ *  PROJECT ToooT (ToooT_UI)
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
  */
 
 import Metal

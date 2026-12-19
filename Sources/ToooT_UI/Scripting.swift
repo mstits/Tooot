@@ -72,10 +72,12 @@ import ToooT_Core
     public func setNote(_ row: Int, _ channel: Int, _ freq: Double, _ instrument: Int) {
         guard row >= 0, row < 64, channel >= 0, channel < kMaxChannels else { return }
         let idx = (state.currentPattern * 64 + row) * kMaxChannels + channel
+        // value2 = velocity (0…1); 0 reads as silence in the engine, so scripts
+        // get the same explicit 0.8 default the UI generators use.
         state.sequencerData.events[idx] = TrackerEvent(
             type: .noteOn, channel: UInt8(channel),
             instrument: UInt8(clamping: instrument),
-            value1: Float(freq), value2: 1.0)
+            value1: Float(freq), value2: 0.8)
         state.textureInvalidationTrigger += 1
     }
 

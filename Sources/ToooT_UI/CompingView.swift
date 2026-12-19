@@ -15,6 +15,9 @@ public struct CompingView: View {
     public var state: PlaybackState
     public var channel: Int
     public var bpm: Int
+    /// Publishes take-lane edits into the render snapshot (D-91): a painted
+    /// region is only audible after a publish that rebuilds `takeLanes`.
+    public var timeline: Timeline?
 
     /// Beats visible across the canvas width. 32 = a typical 8-bar window.
     @State private var visibleBeats: Double = 32
@@ -22,8 +25,8 @@ public struct CompingView: View {
     @State private var dragStart: (beat: Double, takeID: UUID)? = nil
     @State private var dragCurrent: Double? = nil
 
-    public init(state: PlaybackState, channel: Int, bpm: Int) {
-        self.state = state; self.channel = channel; self.bpm = bpm
+    public init(state: PlaybackState, channel: Int, bpm: Int, timeline: Timeline? = nil) {
+        self.state = state; self.channel = channel; self.bpm = bpm; self.timeline = timeline
     }
 
     public var body: some View {
@@ -75,6 +78,12 @@ public struct CompingView: View {
                 if hi - lo > 0.05 {
                     lane.paintRegion(CompRegion(startBeat: lo, endBeat: hi,
                                                 takeID: start.takeID))
+                    // D-91: publish the edit — the rest of the take-editing
+                    // path (commit/replace) goes through publishSnapshot,
+                    // which rebuilds the snapshot's takeLanes; without it a
+                    // painted region reached the engine only on the next
+                    // unrelated publish.
+                    timeline?.publishSnapshot()
                 }
                 dragStart = nil; dragCurrent = nil
             }
