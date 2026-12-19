@@ -1,6 +1,6 @@
 /*
  *  PROJECT ToooT (ToooT_Plugins)
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
  *
  *  AUv3 discovery utility.
  *
@@ -26,9 +26,33 @@ import os.log
 ///      cold launch (Timeline does this — UI gets populated when the
 ///      scan finishes, no main-thread block).
 ///   3. Read `availablePlugins` directly — empty until discovery has run.
+///
+/// D-80: the scan state is synchronized. The manager is `@unchecked
+/// Sendable` and its scanner runs on a detached task while the main actor
+/// reads — plain vars were a data race. Both fields now live behind one
+/// `NSLock`; readers get an immutable value snapshot (the array is a value
+/// type, so the copy under the lock never aliases the scan's buffer).
 public final class AUv3HostManager: @unchecked Sendable {
-    public private(set) var availablePlugins: [AVAudioUnitComponent] = []
-    public private(set) var hasScanned: Bool = false
+    private let stateLock = NSLock()
+    private var scannedPlugins: [AVAudioUnitComponent] = []
+    private var scannedOnce = false
+
+    /// Every discovered AUv3 component (effects + instruments). Empty until
+    /// the first scan completes; the returned array is a snapshot — later
+    /// scans never mutate a previously returned value.
+    public var availablePlugins: [AVAudioUnitComponent] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return scannedPlugins
+    }
+
+    /// Whether a scan has completed (successfully or not — the flag marks
+    /// "a scan ran", which is what UAT asserts).
+    public var hasScanned: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return scannedOnce
+    }
 
     public init() {}
 
@@ -55,9 +79,14 @@ public final class AUv3HostManager: @unchecked Sendable {
             componentFlagsMask: 0
         )
         let manager = AVAudioUnitComponentManager.shared()
-        self.availablePlugins = manager.components(matching: effectDesc)
-                              + manager.components(matching: instrumentDesc)
-        self.hasScanned = true
+        let effects = manager.components(matching: effectDesc)
+        let instruments = manager.components(matching: instrumentDesc)
+        // One locked publication: readers never observe a torn
+        // (plugins, hasScanned) pair.
+        stateLock.lock()
+        scannedPlugins = effects + instruments
+        scannedOnce = true
+        stateLock.unlock()
     }
 
     /// Off-main-thread scan. Call once during cold launch from a Task —

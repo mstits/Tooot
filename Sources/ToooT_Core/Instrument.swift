@@ -1,6 +1,6 @@
 /*
  *  PROJECT ToooT (ToooT_Core)
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
  */
 
 import Foundation
@@ -20,11 +20,20 @@ public struct SampleRegion: Sendable, BitwiseCopyable {
     /// Applied as a frequency multiplier: pow(2, finetune / 96.0).
     /// Zero means no detuning (the common case for most samples).
     public var finetune: Int8 = 0
+    /// V4-4: content rate of the stored PCM in Hz — the rate the audio was
+    /// rendered, imported or resampled AT when it was written into the bank.
+    /// Zero means "unknown": dispatch then falls back to the legacy
+    /// musical-Hz `frequency` basis and applies no root-note transpose.
+    /// `SynthVoice.process` divides this by the LIVE session rate on every
+    /// render, so a project moved between session rates keeps playing at the
+    /// correct speed and pitch without rewriting any stored value.
+    public var naturalRateHz: Float = 0
 
-    public init(offset: Int, length: Int, isStereo: Bool = false) {
+    public init(offset: Int, length: Int, isStereo: Bool = false, naturalRateHz: Float = 0) {
         self.offset = offset
         self.length = length
         self.isStereo = isStereo
+        self.naturalRateHz = naturalRateHz
     }
 }
 

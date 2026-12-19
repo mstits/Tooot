@@ -43,7 +43,7 @@ final class PreviewProvider: QLPreviewProvider, QLPreviewingController {
 ```
 
 3. In the extension's `Info.plist`:
-   - `QLSupportedContentTypes`: `["com.apple.projecttooot.mad"]`
+   - `QLSupportedContentTypes`: `["com.tooot.ToooT.mad"]`
    - `NSExtensionPrincipalClass`: `$(PRODUCT_MODULE_NAME).PreviewProvider`
 
 ## Spotlight `.mdimporter`

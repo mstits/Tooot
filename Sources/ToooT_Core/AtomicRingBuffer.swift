@@ -1,6 +1,6 @@
 /*
  *  PROJECT ToooT (ToooT_Core)
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
  *
  *  AtomicRingBuffer — Swift 6 strict-concurrency SPSC ring buffer.
  *

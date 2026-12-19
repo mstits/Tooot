@@ -1,6 +1,6 @@
 /*
  *  PROJECT ToooT (ToooT_UI)
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
  */
 
 import SwiftUI
@@ -11,6 +11,13 @@ public struct HostedPlugin: Identifiable, @unchecked Sendable {
     public let id = UUID(); public let name: String; public let component: AudioComponentDescription; public var au: AUAudioUnit?
 }
 
+/// Owns the LIVE tracker-event slab — the single editing surface every UI
+/// mutator writes in place on the main actor. The render thread never reads
+/// it: `Timeline.publishSnapshot` hands the engine a `SongSnapshot` built
+/// with `copyEvents: true`, whose private copy carries the slab's reachable
+/// span, so in-place edits (including undo/redo's slab-wide memcpy) can
+/// never tear a render-side read. Replacing `events` (project load /
+/// newDocument) still publishes first and grace-frees the old slab.
 public final class SequencerData: @unchecked Sendable {
     public var events: UnsafeMutablePointer<TrackerEvent>
     public init() { self.events = .allocate(capacity: kMaxChannels * 64 * 100); self.events.initialize(repeating: .empty, count: kMaxChannels * 64 * 100) }
@@ -21,7 +28,17 @@ public final class SequencerData: @unchecked Sendable {
 public final class PlaybackState: @unchecked Sendable {
     public var isPlaying: Bool = false
     public var currentOrder: Int = 0
-    public var currentPattern: Int = 0
+    /// Pattern the editor has on screen, 0…99. The write clamp is the source
+    /// of truth for slab indexing: every raw `currentPattern * 64` index
+    /// (PluginDialogs, Scripting, TrackerWorkspace, JITConsoleView) stays in
+    /// range without per-site guards, because a `currentPattern` that was
+    /// never out of range cannot be read out of range.
+    public var currentPattern: Int = 0 {
+        didSet {
+            let clamped = currentPattern.clamped(to: 0...99)
+            if clamped != currentPattern { currentPattern = clamped }
+        }
+    }
     public var currentEngineRow: Int = 0
     public var currentUIRow: Int = 0
     public var fractionalRow: Float = 0.0
@@ -105,12 +122,42 @@ public final class PlaybackState: @unchecked Sendable {
     nonisolated(unsafe) public let panEnvEnabledPtr:   UnsafeMutablePointer<Int32>
     nonisolated(unsafe) public let pitchEnvEnabledPtr: UnsafeMutablePointer<Int32>
 
-    private var undoStack: [[TrackerEvent]] = []; private var redoStack: [[TrackerEvent]] = []
+    /// One undo-history entry. `.pattern` carries the 64-row × kMaxChannels
+    /// grid of a single pattern — 16,384 events (~393 KB) — for edits scoped
+    /// to the pattern on screen; `.slab` carries the whole 100-pattern slab
+    /// (~39 MB) for mutators that span patterns. The label travels with the
+    /// entry so redo can re-pair it with `undoLabels`.
+    private enum EditSnapshot {
+        case slab(label: String, events: [TrackerEvent])
+        case pattern(label: String, pattern: Int, grid: [TrackerEvent])
+        /// One pattern's CC-lane dictionary entries (`"pat.<p>."`-prefixed
+        /// keys). CC lanes live outside the event slab, so the grid cases
+        /// above never cover them; CC-lane drag edits capture this shape.
+        case ccLanes(label: String, pattern: Int, lanes: [String: [Int: Float]])
+        /// Returns the `label` associated value of whichever case `self` is,
+        /// so redo can re-pair the restored entry with `undoLabels`.
+        var label: String {
+            switch self {
+            case .slab(let label, _): return label
+            case .pattern(let label, _, _): return label
+            case .ccLanes(let label, _, _): return label
+            }
+        }
+    }
+    private var undoStack: [EditSnapshot] = []; private var redoStack: [EditSnapshot] = []
     /// Parallel array to undoStack — same length, holds a human-readable label for each
     /// snapshot (e.g. "Paint note", "Fill channel 3", "Shuffle", "Humanize"). The Undo
     /// History Browser surfaces these so the user can jump back N steps meaningfully.
     public private(set) var undoLabels: [String] = []
-    public var textureInvalidationTrigger: Int = 0; public var mixerGeneration: Int = 0; public var activePluginDialog: PluginType? = nil; public var statusMessage: String? = nil
+    public var textureInvalidationTrigger: Int = 0 { didSet { eventsRepublishPending = true } }; public var mixerGeneration: Int = 0; public var activePluginDialog: PluginType? = nil; public var statusMessage: String? = nil
+    /// Set by every `textureInvalidationTrigger` bump — the codebase-wide
+    /// "song content changed" signal — and cleared by every snapshot build
+    /// (`Timeline.buildSongSnapshot`). `Timeline.syncEngineToUI` republishes
+    /// when it is set, so slab mutators that never call `publishSnapshot`
+    /// (undo/redo's memcpy, script bridge writes) reach the render thread
+    /// within one 30 Hz UI tick instead of relying on the snapshot aliasing
+    /// the live slab. Bounded to one publish per tick.
+    public var eventsRepublishPending: Bool = false
 
     // MARK: - Non-Destructive Offline DSP undo
     /// Snapshot of PCM data captured before the last OfflineDSP operation.
@@ -222,7 +269,23 @@ public final class PlaybackState: @unchecked Sendable {
         sidechainAmount   = scene.sidechainAmount
         mixerGeneration  += 1
     }
-    
+
+    /// Writes an empty Instrument into all 256 RT bank slots. The
+    /// `instruments` didSet only overwrites slots the dict defines, so a
+    /// session that replaces its instrument set — New Project, a loaded file
+    /// defining fewer instruments than the previous song — must call this
+    /// before assigning the new dict; otherwise the previous song's
+    /// instruments stay resident and keep triggering their samples. The
+    /// vol/pan/pitch envelope-enable slabs are zeroed with the bank: a
+    /// replacement session inherits no flags, so a cleared bank cannot keep
+    /// applying the previous song's envelopes at the slots it used to own.
+    /// The next publishSnapshot copies the zeroed bank and slabs into the
+    /// render snapshot.
+    public func zeroInstrumentBank() {
+        for i in 0..<256 { instrumentBank[i] = Instrument() }
+        for i in 0..<256 { volEnvEnabledPtr[i] = 0; panEnvEnabledPtr[i] = 0; pitchEnvEnabledPtr[i] = 0 }
+    }
+
     public init() {
         instrumentBank = .allocate(capacity: 256); instrumentBank.initialize(repeating: Instrument(), count: 256)
         channelVolumesPtr = .allocate(capacity: kMaxChannels); channelVolumesPtr.initialize(repeating: 1.0, count: kMaxChannels)
@@ -273,24 +336,169 @@ public final class PlaybackState: @unchecked Sendable {
     public func setSolo(_ s: Bool, for ch: Int) { if ch >= 0 && ch < kMaxChannels { channelSolosPtr[ch] = s ? 1 : 0; mixerGeneration += 1 } }
     public var anySolo: Bool { for i in 0..<kMaxChannels { if channelSolosPtr[i] != 0 { return true } }; return false }
     public var automationLanes: [Int: [BezierAutomationLane]] = [:]; public var channelPositions: [Int: SIMD3<Float>] = [:]
-    public func snapshotForUndo(label: String = "Edit") {
-        let count = kMaxChannels * 64 * 100; let copy = Array(UnsafeBufferPointer(start: sequencerData.events, count: count))
-        if undoStack.count >= 50 { undoStack.removeFirst(); undoLabels.removeFirst() }
-        undoStack.append(copy)
-        undoLabels.append(label)
+    /// How much of the event slab one undo entry captures. Explicit at the
+    /// capture site — no string sentinel decides the scope.
+    public enum UndoScope {
+        /// The whole 100-pattern slab (~39 MB) — for mutators that span
+        /// patterns (channel freeze, MIDI import).
+        case slab
+        /// One pattern's 64-row grid (~393 KB): `pattern` when the caller
+        /// passes an index, otherwise the pattern on screen.
+        case pattern(Int?)
+    }
+    /// Captures an undo point before the caller mutates the event slab.
+    ///
+    /// The scope is explicit: `.pattern(nil)` (or an explicit pattern index)
+    /// captures one pattern's 64-row grid — the shape single-pattern
+    /// mutators (pattern-grid edits, generators, the PatternDSP dialogs)
+    /// capture. `.slab` captures the whole slab for mutators that span
+    /// patterns (channel freeze, MIDI import); a new multi-pattern edit must
+    /// use `.slab` or grow an explicit pattern-list parameter. Callers that
+    /// resume on the main actor after an await pass the pattern they
+    /// captured before the await — the user can switch patterns while the
+    /// await runs, so the on-screen pattern no longer matches where the
+    /// writes land.
+    public func snapshotForUndo(scope: UndoScope, label: String) {
+        switch scope {
+        case .slab:
+            let count = kMaxChannels * 64 * 100
+            pushUndoEntry(.slab(label: label, events: Array(UnsafeBufferPointer(start: sequencerData.events, count: count))))
+        case .pattern(let pattern):
+            let pattern = (pattern ?? currentPattern).clamped(to: 0...99)
+            let patternBase = pattern * 64 * kMaxChannels
+            let grid = Array(UnsafeBufferPointer(start: sequencerData.events + patternBase, count: 64 * kMaxChannels))
+            pushUndoEntry(.pattern(label: label, pattern: pattern, grid: grid))
+        }
+    }
+    /// Labeled capture of one pattern's grid — the editing hot path.
+    /// `pattern` selects the pattern (nil = the one on screen).
+    public func snapshotForUndo(pattern: Int? = nil, label: String) {
+        snapshotForUndo(scope: .pattern(pattern), label: label)
+    }
+    /// Labeled capture of one pattern's CC-lane entries — the CC-lane drag
+    /// path. The lane keys are `"pat.<p>.ch.<c>.cc.<n>"`, so the trailing dot
+    /// in the prefix keeps pattern 1 from matching pattern 12's keys.
+    public func snapshotForUndoCCLanes(pattern: Int? = nil, label: String) {
+        let pattern = (pattern ?? currentPattern).clamped(to: 0...99)
+        let prefix = "pat.\(pattern)."
+        let lanes = ccLanes.filter { $0.key.hasPrefix(prefix) }
+        pushUndoEntry(.ccLanes(label: label, pattern: pattern, lanes: lanes))
+    }
+    /// Unlabeled whole-slab capture — the legacy call, displayed as "Edit"
+    /// in the Undo History Browser. Multi-pattern mutators keep using it.
+    public func snapshotForUndo() {
+        snapshotForUndo(scope: .slab, label: "Edit")
+    }
+    /// Byte budget for the undo history's snapshots. The old 50-entry cap
+    /// with whole-slab captures (~39 MB each) let retention reach
+    /// order-gigabyte sizes, so memory is now bounded by bytes: oldest
+    /// entries are evicted until the live total fits. The 50-entry ceiling
+    /// stays as the browser-visible history depth.
+    private static let undoHistoryByteCap = 256 * 1024 * 1024
+    /// Live snapshot bytes across BOTH stacks — `undo` and `redo` only move
+    /// entries between the stacks, so the total changes only on capture,
+    /// eviction, `resetEditHistory`, and the `.ccLanes` inverse resync
+    /// (whose size can differ from the popped entry).
+    private var undoHistoryBytes = 0
+    /// Snapshot byte size of one entry (grid rows × `TrackerEvent` stride).
+    private func entryByteSize(_ entry: EditSnapshot) -> Int {
+        switch entry {
+        case .slab: return kMaxChannels * 64 * 100 * MemoryLayout<TrackerEvent>.stride
+        case .pattern: return 64 * kMaxChannels * MemoryLayout<TrackerEvent>.stride
+        case .ccLanes(_, _, let lanes):
+            var bytes = 0
+            for (key, lane) in lanes {
+                bytes += key.utf8.count + MemoryLayout<Int>.stride
+                bytes += lane.count * (MemoryLayout<Int>.stride + MemoryLayout<Float>.stride)
+            }
+            return bytes
+        }
+    }
+    /// Appends a capture to the undo stack: drops the redo branch (a fresh
+    /// edit always invalidates it, releasing its bytes first), then evicts
+    /// oldest undo entries until the byte cap fits. A single capture larger
+    /// than the cap evicts everything and is kept alone, so the newest edit
+    /// is always undoable.
+    private func pushUndoEntry(_ entry: EditSnapshot) {
+        undoHistoryBytes -= redoStack.reduce(0) { $0 + entryByteSize($1) }
         redoStack.removeAll()
+        let bytes = entryByteSize(entry)
+        while !undoStack.isEmpty && undoHistoryBytes + bytes > Self.undoHistoryByteCap {
+            undoHistoryBytes -= entryByteSize(undoStack.removeFirst())
+            undoLabels.removeFirst()
+        }
+        if undoStack.count >= 50 {
+            undoHistoryBytes -= entryByteSize(undoStack.removeFirst())
+            undoLabels.removeFirst()
+        }
+        undoStack.append(entry)
+        undoLabels.append(entry.label)
+        undoHistoryBytes += bytes
+    }
+    /// Clears all edit history. Must be called whenever the events slab is
+    /// replaced wholesale (document load, New Project, template apply):
+    /// the stacks hold snapshots of the PREVIOUS song's slab, and undoing
+    /// after opening another document would splice the old song's events
+    /// into the new one. DSP undo is cleared too — its bank offsets refer
+    /// to the previous document's instrument layout.
+    public func resetEditHistory() {
+        undoStack.removeAll(); redoStack.removeAll(); undoLabels.removeAll()
+        undoHistoryBytes = 0
+        dspUndoBuffer = nil; dspUndoOffset = 0; dspUndoInstrument = 0
     }
     public func undo() {
-        guard let snapshot = undoStack.popLast() else { return }
+        guard let entry = undoStack.popLast() else { return }
         _ = undoLabels.popLast()
-        let count = kMaxChannels * 64 * 100; let copy = Array(UnsafeBufferPointer(start: sequencerData.events, count: count))
-        redoStack.append(copy); snapshot.withUnsafeBufferPointer { src in guard let base = src.baseAddress else { return }; memcpy(sequencerData.events, base, count * MemoryLayout<TrackerEvent>.size) }
+        applyEditSnapshot(entry, pushingInverseTo: &redoStack)
+        resyncUndoBytes(popped: entry, inverseFrom: &redoStack)
         textureInvalidationTrigger += 1
     }
     public func redo() {
-        guard let snapshot = redoStack.popLast() else { return }; let count = kMaxChannels * 64 * 100; let copy = Array(UnsafeBufferPointer(start: sequencerData.events, count: count))
-        undoStack.append(copy); snapshot.withUnsafeBufferPointer { src in guard let base = src.baseAddress else { return }; memcpy(sequencerData.events, base, count * MemoryLayout<TrackerEvent>.size) }
+        guard let entry = redoStack.popLast() else { return }
+        // Re-append the entry's label so undoLabels stays parallel to the
+        // undoStack entry the restore below pushes.
+        undoLabels.append(entry.label)
+        applyEditSnapshot(entry, pushingInverseTo: &undoStack)
+        resyncUndoBytes(popped: entry, inverseFrom: &undoStack)
         textureInvalidationTrigger += 1
+    }
+    /// `.ccLanes` inverses differ in byte size from the popped entry when the
+    /// edit added or removed lane keys — re-sync the counter with the inverse
+    /// just pushed (a no-op delta for `.slab`/`.pattern`, whose inverses match
+    /// the popped entry's shape exactly).
+    private func resyncUndoBytes(popped: EditSnapshot, inverseFrom stack: inout [EditSnapshot]) {
+        if let inverse = stack.last {
+            undoHistoryBytes += entryByteSize(inverse) - entryByteSize(popped)
+        }
+    }
+    /// Writes `entry`'s captured events back into the live slab and pushes
+    /// the slab's state at restore time — same shape, same label — onto
+    /// `inverseStack` so the opposite undo/redo step can replay it.
+    private func applyEditSnapshot(_ entry: EditSnapshot, pushingInverseTo inverseStack: inout [EditSnapshot]) {
+        switch entry {
+        case .slab(let label, let snapshot):
+            let count = kMaxChannels * 64 * 100
+            inverseStack.append(.slab(label: label, events: Array(UnsafeBufferPointer(start: sequencerData.events, count: count))))
+            snapshot.withUnsafeBufferPointer { src in guard let srcBase = src.baseAddress else { return }; memcpy(sequencerData.events, srcBase, count * MemoryLayout<TrackerEvent>.stride) }
+        case .pattern(let label, let pattern, let grid):
+            let count = 64 * kMaxChannels
+            let patternBase = pattern * 64 * kMaxChannels
+            inverseStack.append(.pattern(label: label, pattern: pattern, grid: Array(UnsafeBufferPointer(start: sequencerData.events + patternBase, count: count))))
+            grid.withUnsafeBufferPointer { src in guard let srcBase = src.baseAddress else { return }; memcpy(sequencerData.events + patternBase, srcBase, count * MemoryLayout<TrackerEvent>.stride) }
+        case .ccLanes(let label, let pattern, let lanes):
+            // Inverse captures the SAME prefix's keys as they are NOW —
+            // including any the edit added — so restore is exact in both
+            // directions: drop every prefix key, then re-insert the
+            // captured set.
+            let prefix = "pat.\(pattern)."
+            inverseStack.append(.ccLanes(label: label, pattern: pattern, lanes: ccLanes.filter { $0.key.hasPrefix(prefix) }))
+            // Snapshot the key list BEFORE mutating: removing entries while
+            // iterating ccLanes.keys is undefined behavior (backward-shift
+            // deletion can pull an unvisited entry into a visited bucket and
+            // silently skip it).
+            for key in ccLanes.keys.filter({ $0.hasPrefix(prefix) }) { ccLanes.removeValue(forKey: key) }
+            for (key, lane) in lanes { ccLanes[key] = lane }
+        }
     }
     public func isEnvelopeEnabled(type: Int, instrument: Int) -> Bool {
         guard instrument >= 0 && instrument < 256 else { return false }

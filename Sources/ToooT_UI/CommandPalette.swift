@@ -204,6 +204,53 @@ public extension View {
 // MARK: - Default command registration
 
 public extension CommandRegistry {
+    /// Registers the app-scope built-ins — the commands whose actions only
+    /// post NotificationCenter events, so they work at launch before any
+    /// document window has a live session. Called once from the app root
+    /// (ProjectToooTApp.init); registering again is harmless (same ids
+    /// replace). Commands that need the live PlaybackState/AudioHost/Timeline
+    /// are registered per window by `registerDefaults(state:host:timeline:)`,
+    /// whose same-id entries replace these.
+    ///
+    /// D-90: at action time the palette sheet's parent document window is
+    /// resolvable (the palette is presented inside a document window), so the
+    /// posts carry that window's `AudioHost.instanceID` via
+    /// `WindowDocumentRegistry.keyWindowInstanceID()`; with no mapped window
+    /// they keep posting `object: nil`, the legacy broadcast.
+    @MainActor
+    func registerDefaults() {
+        register(PaletteCommand(id: "transport.play-stop", title: "Play / Stop Toggle",
+                                category: "Transport", shortcut: "Space") {
+            NotificationCenter.default.post(name: NSNotification.Name("TransportToggle"),
+                                            object: WindowDocumentRegistry.shared.keyWindowInstanceID())
+        })
+        register(PaletteCommand(id: "transport.stop", title: "Stop",
+                                category: "Transport") {
+            NotificationCenter.default.post(name: NSNotification.Name("TransportStop"),
+                                            object: WindowDocumentRegistry.shared.keyWindowInstanceID())
+        })
+        register(PaletteCommand(id: "file.autosave.restore", title: "Restore Last Autosave",
+                                category: "File") {
+            guard let url = AudioHost.recentAutosaves().first else { return }
+            // D-90: the URL rides in userInfo; `object` carries the palette's
+            // window's routing instance UUID (nil = legacy broadcast).
+            NotificationCenter.default.post(
+                name: NSNotification.Name("LoadModFileURL"),
+                object: WindowDocumentRegistry.shared.keyWindowInstanceID(),
+                userInfo: ["url": url])
+        })
+        register(PaletteCommand(id: "file.export.wav", title: "Export Project to WAV…",
+                                category: "File") {
+            NotificationCenter.default.post(name: NSNotification.Name("ExportAudio"),
+                                            object: WindowDocumentRegistry.shared.keyWindowInstanceID())
+        })
+        register(PaletteCommand(id: "file.export.stems", title: "Export Stems…",
+                                category: "File") {
+            NotificationCenter.default.post(name: NSNotification.Name("ExportStems"),
+                                            object: WindowDocumentRegistry.shared.keyWindowInstanceID())
+        })
+    }
+
     /// Registers the DAW's built-in commands against a live `PlaybackState`/`AudioHost`/`Timeline`.
     /// Call from the app root once after engine setup. Use weak captures so the registry
     /// doesn't pin the UI model.
@@ -246,7 +293,12 @@ public extension CommandRegistry {
                                 category: "File") { [weak state] in
             guard let state,
                   let url = AudioHost.latestAutosave(for: state.songTitle) else { return }
-            NotificationCenter.default.post(name: NSNotification.Name("LoadModFileURL"), object: url)
+            // D-90: the URL rides in userInfo; `object` carries the palette's
+            // window's routing instance UUID (nil = legacy broadcast).
+            NotificationCenter.default.post(
+                name: NSNotification.Name("LoadModFileURL"),
+                object: WindowDocumentRegistry.shared.keyWindowInstanceID(),
+                userInfo: ["url": url])
         })
 
         // MIDI panic — kills transport + sends All Notes Off / All Sound Off on every channel.
@@ -256,14 +308,17 @@ public extension CommandRegistry {
             host.midiPanic(state: state)
         })
 
-        // Export
+        // Export — D-90: routed to the palette's own window the same way the
+        // app-scope defaults are (the palette sheet's parent document window).
         register(PaletteCommand(id: "file.export.wav", title: "Export Project to WAV…",
                                 category: "File") {
-            NotificationCenter.default.post(name: NSNotification.Name("ExportAudio"), object: nil)
+            NotificationCenter.default.post(name: NSNotification.Name("ExportAudio"),
+                                            object: WindowDocumentRegistry.shared.keyWindowInstanceID())
         })
         register(PaletteCommand(id: "file.export.stems", title: "Export Stems…",
                                 category: "File") {
-            NotificationCenter.default.post(name: NSNotification.Name("ExportStems"), object: nil)
+            NotificationCenter.default.post(name: NSNotification.Name("ExportStems"),
+                                            object: WindowDocumentRegistry.shared.keyWindowInstanceID())
         })
 
         // Editing

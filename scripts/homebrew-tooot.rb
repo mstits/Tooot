@@ -25,6 +25,9 @@ cask "tooot" do
 
   zap trash: [
     "~/Library/Application Support/ToooT",
+    "~/Library/Preferences/com.tooot.ToooT.plist",
+    # Legacy identifier from pre-2.0 builds (os_log subsystem / UserDefaults);
+    # pre-2.0 bundle.sh wrote CFBundleIdentifier all-lowercase.
     "~/Library/Preferences/com.apple.projecttooot.plist"
   ]
 end

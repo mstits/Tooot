@@ -1,6 +1,6 @@
 /*
  *  PROJECT ToooT (ToooT_IO)
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
  *  PHASE 3D Spatial Audio Manager.
  */
 
@@ -22,8 +22,23 @@ public final class SpatialManager: @unchecked Sendable {
     private var bufferPools: [Int: [AVAudioPCMBuffer]] = [:]
     private var poolIndices: [Int: Int] = [:]
     private let poolSize = 3
-    
+
     private let audioFormat: AVAudioFormat
+
+    /// Guards the mutable source/stream/pool dictionaries. The manager is
+    /// `@unchecked Sendable` with two writer/reader classes: the MAIN thread
+    /// through `updateVoicePosition`/`getOrCreateSource` and the REAL-TIME
+    /// thread through `pushAudio` (reads `streamNodes`/`bufferPools`/
+    /// `poolIndices`). Before this lock the RT read raced the main-thread
+    /// dict mutation — a dictionary crash, not just a torn value. The
+    /// critical sections stay bounded: main-thread channel setup builds its
+    /// PHASE objects and pool buffers OUTSIDE the lock and publishes the
+    /// dictionary entries in one short section (holding the lock across the
+    /// build blocked `pushAudio` behind main-thread allocation work — an
+    /// RT-safety violation), and the RT critical section is two dictionary
+    /// reads + `scheduleBuffer` (which locks internally in PHASE anyway) —
+    /// no allocation, no unbounded work inside the lock.
+    private let stateLock = NSLock()
 
     /// Initialize PHASE at the project's sample rate. Must match `AudioEngine.sampleRate`
     /// — the push-stream nodes reject buffers whose format doesn't line up.
@@ -44,31 +59,71 @@ public final class SpatialManager: @unchecked Sendable {
     }
     
     private func getOrCreateSource(for channel: Int) -> PHASESource {
+        stateLock.lock()
         if let existing = sources[channel] {
+            stateLock.unlock()
             return existing
         }
-        
+        stateLock.unlock()
+
+        // Build everything the channel needs WITHOUT `stateLock` held: source
+        // creation, PHASE graph registration, sound-event start and the pool
+        // allocation are all main-thread work that allocates, and the RT
+        // thread's `pushAudio` blocks on `stateLock` behind it. Until the
+        // publication below, `pushAudio` simply finds no entries for
+        // `channel` and returns — audio is not spatialized for that window.
         let source = PHASESource(engine: engine)
         try? engine.rootObject.addChild(source)
+        let components = setupPHASEStream(for: channel, source: source)
+
+        // Publish the built components in ONE short critical section (two
+        // dictionary writes each, no allocation). Both writers are
+        // main-thread callers, so the re-check below never fires today; it
+        // keeps a future second publisher from clobbering a published
+        // channel with a duplicate build.
+        stateLock.lock()
+        if let existing = sources[channel] {
+            stateLock.unlock()
+            return existing
+        }
         sources[channel] = source
-        
-        setupPHASEStream(for: channel, source: source)
+        if let node = components.node {
+            streamNodes[channel] = node
+            // Publish the pool only when it actually holds buffers — an
+            // empty pool published with index 0 would crash `pushAudio`'s
+            // `pool[idx]` subscript; leaving it unpublished makes
+            // `pushAudio` return instead.
+            if !components.pool.isEmpty {
+                bufferPools[channel] = components.pool
+                poolIndices[channel] = 0
+            }
+        }
+        if let event = components.event {
+            soundEvents[channel] = event
+        }
+        stateLock.unlock()
         return source
     }
-    
-    private func setupPHASEStream(for channel: Int, source: PHASESource) {
+
+    /// Builds one channel's spatial stream: mixer + stream-node definitions,
+    /// the registered sound-event asset, the started `PHASESoundEvent` with
+    /// its push-stream node, and the pre-allocated buffer pool. Creates and
+    /// allocates WITHOUT holding `stateLock` (see `getOrCreateSource`) and
+    /// mutates no shared state — the caller publishes the returned components.
+    private func setupPHASEStream(for channel: Int, source: PHASESource)
+        -> (node: PHASEPushStreamNode?, event: PHASESoundEvent?, pool: [AVAudioPCMBuffer]) {
         // 1. Mixer Definition (Spatial head-relative for true 3D)
         let spatialPipeline = PHASESpatialPipeline(flags: [.directPathTransmission])!
         let spatialMixerDefinition = PHASESpatialMixerDefinition(spatialPipeline: spatialPipeline)
         spatialMixerDefinition.distanceModelParameters = PHASEGeometricSpreadingDistanceModelParameters()
-        
+
         // 2. Stream Node Definition
         let streamNodeDefinition = PHASEPushStreamNodeDefinition(
             mixerDefinition: spatialMixerDefinition,
             format: audioFormat,
             identifier: "stream-\(channel)"
         )
-        
+
         // 3. Register Asset
         let assetIdentifier = "event-\(channel)"
         do {
@@ -79,7 +134,7 @@ public final class SpatialManager: @unchecked Sendable {
         } catch {
             print("Failed to register PHASE sound event asset: \(error)")
         }
-        
+
         // 4. Mixer Parameters
         let mixerParameters = PHASEMixerParameters()
         mixerParameters.addSpatialMixerParameters(
@@ -87,29 +142,27 @@ public final class SpatialManager: @unchecked Sendable {
             source: source,
             listener: listener
         )
-        
+
         // 5. Start Sound Event
-        if let soundEvent = try? PHASESoundEvent(
+        guard let soundEvent = try? PHASESoundEvent(
             engine: engine,
             assetIdentifier: assetIdentifier,
             mixerParameters: mixerParameters
-        ) {
-            soundEvents[channel] = soundEvent
-            if let node = soundEvent.pushStreamNodes["stream-\(channel)"] {
-                streamNodes[channel] = node
-                
-                // Pre-allocate buffer pool for this channel
-                var pool: [AVAudioPCMBuffer] = []
-                for _ in 0..<poolSize {
-                    if let buf = AVAudioPCMBuffer(pcmFormat: audioFormat, frameCapacity: 4096) {
-                        pool.append(buf)
-                    }
+        ) else { return (nil, nil, []) }
+
+        var node: PHASEPushStreamNode?
+        var pool: [AVAudioPCMBuffer] = []
+        if let streamNode = soundEvent.pushStreamNodes["stream-\(channel)"] {
+            node = streamNode
+            // Pre-allocate buffer pool for this channel
+            for _ in 0..<poolSize {
+                if let buf = AVAudioPCMBuffer(pcmFormat: audioFormat, frameCapacity: 4096) {
+                    pool.append(buf)
                 }
-                bufferPools[channel] = pool
-                poolIndices[channel] = 0
             }
-            soundEvent.start()
         }
+        soundEvent.start()
+        return (node, soundEvent, pool)
     }
     
     /// Pre-warms PHASE sources and stream nodes for the first `count` channels on the main thread.
@@ -122,6 +175,10 @@ public final class SpatialManager: @unchecked Sendable {
         }
     }
 
+    /// Moves one channel's PHASE source. Main-thread publisher (D-92): the
+    /// spatial drag reaches this through `AudioHost.publishSpatialPositions`;
+    /// a channel that was never pre-warmed gets its source created here,
+    /// which is why the dictionary access is locked (see `stateLock`).
     public func updateVoicePosition(channel: Int, x: Float, y: Float, z: Float) {
         let source = getOrCreateSource(for: channel)
         
@@ -134,21 +191,27 @@ public final class SpatialManager: @unchecked Sendable {
     /// Routes actual audio data from the tracker engine into PHASE.
     /// This is called from the high-priority audio thread.
     public func pushAudio(channel: Int, buffer: UnsafePointer<Float>, frames: Int) {
+        // D-92 (producer half): the dictionaries this reads are also mutated
+        // by main-thread `updateVoicePosition` source creation — the lock is
+        // what makes that coexistence memory-safe. Bounded critical section:
+        // lookups, one memcpy and the schedule call; nothing allocates.
+        stateLock.lock()
+        defer { stateLock.unlock() }
         guard let node = streamNodes[channel],
               let pool = bufferPools[channel],
               let idx = poolIndices[channel] else { return }
-        
+
         let pcmBuffer = pool[idx]
         pcmBuffer.frameLength = AVAudioFrameCount(frames)
-        
+
         // Copy mono data into the pre-allocated AVAudioPCMBuffer
         if let dest = pcmBuffer.floatChannelData?[0] {
             memcpy(dest, buffer, frames * MemoryLayout<Float>.size)
         }
-        
+
         // Schedule in PHASE engine
         node.scheduleBuffer(buffer: pcmBuffer)
-        
+
         // Cycle pool index
         poolIndices[channel] = (idx + 1) % poolSize
     }
@@ -162,6 +225,8 @@ public final class SpatialManager: @unchecked Sendable {
     /// Tears down all PHASE resources to prevent memory leaks.
     public func stop() {
         engine.stop()
+        stateLock.lock()
+        defer { stateLock.unlock() }
         for (_, event) in soundEvents { event.stopAndInvalidate() }
         soundEvents.removeAll()
         streamNodes.removeAll()

@@ -34,13 +34,10 @@ final class StabilityTests: XCTestCase {
     
     @MainActor
     func testDiagnoseRender() async throws {
-        let modURL = URL(fileURLWithPath: "../Examples/Carbon Example/small MOD Music.mod")
-        print("🔍 DIAGNOSE: Attempting to load MOD file from: \(modURL.path)")
-        
         let engine = try AudioEngine(componentDescription: AudioComponentDescription())
         engine.sharedStatePtr.pointee.isPlaying = 1
         engine.sharedStatePtr.pointee.masterVolume = 1.0
-        
+
         // Setup a valid snapshot
         let slab: UnsafeMutablePointer<TrackerEvent> = .allocate(capacity: kMaxChannels * 64 * 100)
         slab.initialize(repeating: .empty, count: kMaxChannels * 64 * 100)
@@ -48,40 +45,40 @@ final class StabilityTests: XCTestCase {
         instBank.initialize(repeating: Instrument(), count: 256)
         let emptyEnvs: UnsafeMutablePointer<Int32> = .allocate(capacity: 256)
         emptyEnvs.initialize(repeating: 0, count: 256)
-        
+
         let snap = SongSnapshot(
-            events: slab, 
-            instruments: instBank, 
-            orderList: [0], 
+            events: slab,
+            instruments: instBank,
+            orderList: [0],
             songLength: 1,
             volEnv: emptyEnvs,
             panEnv: emptyEnvs,
             pitchEnv: emptyEnvs
         )
         engine.updateSongSnapshot(snap)
-        
+
         let renderBlock = engine.internalRenderBlock
         var timeStamp = AudioTimeStamp()
         var actionFlags = AudioUnitRenderActionFlags()
-        
+
         let outFormat = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
         guard let pcmBuffer = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: 100) else {
             XCTFail("Could not create pcmBuffer")
             return
         }
         pcmBuffer.frameLength = 100
-        
-        _ = renderBlock(&actionFlags, &timeStamp, 100, 0, pcmBuffer.mutableAudioBufferList, nil, nil)
-        
+
+        let status = renderBlock(&actionFlags, &timeStamp, 100, 0, pcmBuffer.mutableAudioBufferList, nil, nil)
+        XCTAssertEqual(status, noErr, "Render block must return noErr for an empty snapshot")
+
         if let ptr = pcmBuffer.floatChannelData?[0] {
-            print("🔍 DIAGNOSE: First 20 rendered samples (L channel):")
-            var renderStr = ""
-            for i in 0..<20 {
-                renderStr += "\(ptr[i]), "
+            for i in 0..<100 {
+                XCTAssertTrue(ptr[i].isFinite, "Rendered sample \(i) must be finite (got \(ptr[i]))")
             }
-            print(renderStr)
+        } else {
+            XCTFail("Render block produced no writable L channel")
         }
-        
+
         slab.deallocate()
         instBank.deallocate()
         emptyEnvs.deallocate()

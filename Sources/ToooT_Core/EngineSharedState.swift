@@ -1,9 +1,44 @@
 /*
  *  PROJECT ToooT (ToooT_Core)
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
  */
 
 import Foundation
+
+/// Fixed-layout 256-bit channel bitmask (one bit per tracker channel) for the
+/// engine-side mute/solo matrix. Value type with no heap references so it can
+/// live inside `EngineSharedState` and be read by the render thread with plain
+/// loads; bit SET means the flag is active (so a zero-initialized mask means
+/// "everything audible").
+public struct ChannelMask: Sendable, BitwiseCopyable {
+    public var words: (UInt64, UInt64, UInt64, UInt64)
+
+    public init() { self.words = (0, 0, 0, 0) }
+
+    @inline(__always)
+    public func isSet(_ ch: Int) -> Bool {
+        guard ch >= 0 && ch < 256 else { return false }
+        let bit = UInt64(1) << UInt64(ch & 63)
+        switch ch >> 6 {
+        case 0:  return words.0 & bit != 0
+        case 1:  return words.1 & bit != 0
+        case 2:  return words.2 & bit != 0
+        default: return words.3 & bit != 0
+        }
+    }
+
+    @inline(__always)
+    public mutating func set(_ ch: Int) {
+        guard ch >= 0 && ch < 256 else { return }
+        let bit = UInt64(1) << UInt64(ch & 63)
+        switch ch >> 6 {
+        case 0:  words.0 |= bit
+        case 1:  words.1 |= bit
+        case 2:  words.2 |= bit
+        default: words.3 |= bit
+        }
+    }
+}
 
 /// Atomic state shared between the UI and the Real-Time Audio Thread.
 public struct EngineSharedState {
@@ -66,12 +101,38 @@ public struct EngineSharedState {
     public var realtimeMulticoreEnabled: Int32 = 0
     public var bpm: Int32 = 125
     public var ticksPerRow: Int32 = 6
+
+    /// Engine-side mute/solo matrix (V27-0). The publishing thread writes the
+    /// raw per-channel mute/solo flags here (see
+    /// `AudioRenderNode.publishMuteSolo`); every render path consults
+    /// `isChannelAudible` AFTER the per-channel volume is read, so an
+    /// automation lane writing `ch.<N>.volume` can no longer resurrect a
+    /// muted channel within one row — the mask gates the mix stage itself,
+    /// downstream of every volume write. A zero-initialized mask means
+    /// "everything audible", so offline exports (fresh `EngineSharedState`)
+    /// are unaffected.
+    public var channelMuteMask: ChannelMask = ChannelMask()
+    public var channelSoloMask: ChannelMask = ChannelMask()
+    /// 1 when at least one channel is soloed — solo then mutes every
+    /// non-soloed channel regardless of its mute bit.
+    public var anyChannelSolo: Int32 = 0
     /// Algorithmic seed — written by the audio engine each row, read atomically by synthesis
     /// modules in NeuralIntelligenceView.  Encodes: upper 16 bits = pattern×64+row,
     /// lower 16 bits = BPM×ticksPerRow, giving a unique, tempo-aware seed per row.
     public var algSeed: UInt32 = 0
     // Note: per-channel volumes/pans are in RenderResources (AudioRenderNode) and
     // AudioEngine.channelVolumesPtr/channelPansPtr — not duplicated here.
-    
+
+    /// True when channel `ch` contributes to the master/bus mix under the
+    /// current mute/solo matrix: unmuted, and — when any channel is soloed —
+    /// soloed. Called per voice per render path; plain loads only, no locks,
+    /// no allocation.
+    @inline(__always)
+    public func isChannelAudible(_ ch: Int) -> Bool {
+        if channelMuteMask.isSet(ch) { return false }
+        if anyChannelSolo != 0 { return channelSoloMask.isSet(ch) }
+        return true
+    }
+
     public init() {}
 }

@@ -18,13 +18,18 @@ import ToooT_Core
 public struct SessionGridView: View {
     @Bindable var state: PlaybackState
     @State private var grid: SessionGrid
+    /// Snapshot publisher for the open document — launch/stop actions call
+    /// `publishSnapshot()` directly so the render thread sees the new live
+    /// set instead of waiting for the next edit-driven publish.
+    let timeline: Timeline?
 
     @State private var selectedRow: Int = 0
     @State private var selectedCol: Int = 0
     @State private var quantization: LaunchQuantization = .bar
 
-    public init(state: PlaybackState) {
+    public init(state: PlaybackState, timeline: Timeline?) {
         self.state = state
+        self.timeline = timeline
         // Single source of truth: route the view's grid through PlaybackState
         // so the live `livePlayback` / `liveSinceBeat` state reaches
         // `Timeline.publishSnapshot` → `SessionLiveSnapshot` → render thread.
@@ -202,24 +207,126 @@ public struct SessionGridView: View {
 
     // MARK: - Actions
 
+    /// Playhead position in project beats — (pattern * 64 + row) / 4, the
+    /// same formula `Timeline.currentProjectBeat` feeds to `advanceLaunches`;
+    /// the render path's session loop math compares `liveSinceBeat` in this
+    /// domain too.
+    private var currentProjectBeat: Beats {
+        Beats(Double(state.currentPattern * 64 + state.currentEngineRow) / 4.0)
+    }
+
+    /// Beat spans the transport actually occupies: pattern p spans
+    /// [p*16, p*16+16) beats (1 pattern = 64 rows = 16 beats), one per entry
+    /// of the first `songLength` order slots — the render reads
+    /// `orderList[orderIdx]` per row and wraps at songLength. Entries floor
+    /// at 0 like AudioRenderNode's order lookup, and pattern 0 joins the set
+    /// whenever the list is shorter than songLength because order indices
+    /// past the list fall back to it. Feeds `launchCell`'s span-aware
+    /// boundary search so a quantized launch can't land in a skipped
+    /// pattern's span.
+    private var playableSpans: [Range<Double>] {
+        let length = max(0, state.songLength)
+        var patterns = Set(state.orderList.prefix(length).map { max(0, $0) })
+        if state.orderList.count < length || patterns.isEmpty {
+            patterns.insert(0)
+        }
+        return patterns.map { Double($0) * 16.0 ..< Double($0) * 16.0 + 16.0 }
+    }
+
+    /// Launch clock handed to `launchCell` / `launchScene`, picked by
+    /// transport state. Playing: the project beat plus the order list's
+    /// playable spans, so the quantized boundary re-anchors out of skipped
+    /// patterns. Stopped or paused: the legacy row-domain beat (row / 4, no
+    /// spans) — a boundary quantized from an editing pattern's project beat
+    /// can sit at or past the highest playable span, where
+    /// `nextPlayableBoundary` returns nil and the launch is dropped. The
+    /// launch action's own `publishSnapshot` runs `advanceLaunches` at the
+    /// engine's frozen playhead beat, so a stopped launch quantized at or
+    /// below that beat promotes to livePlayback immediately and is silent
+    /// until play; only a boundary above the frozen playhead stays pending
+    /// and promotes once playback crosses it. Caveat: a pending that sits at
+    /// or past the highest playable beat can never be crossed — the playhead
+    /// wraps to a lower span first — so Timeline's per-tick prune re-anchors
+    /// it to the next playable span start (or the song start when none
+    /// remains) instead of letting it pend forever.
+    private var launchClock: (beat: Beats, spans: [Range<Double>]?) {
+        if state.isPlaying {
+            return (currentProjectBeat, playableSpans)
+        }
+        return (Beats(Double(state.currentEngineRow) / 4.0), nil)
+    }
+
+    /// `launchClock` with the wrap product decision applied. While playing, a
+    /// quantized boundary at or above the reachable ceiling (the highest
+    /// playable span's end — the last bar for `.bar`, last ~4 bars for
+    /// `.fourBar`) gets nil from `nextPlayableBoundary`: the playhead wraps to
+    /// a lower span instead of crossing the boundary, so queueing there would
+    /// strand the pending forever. The launch is not dropped — it queues at
+    /// the lowest playable span start, which sits at or below the playhead
+    /// (the ceiling was reached), so the launch action's own
+    /// `publishSnapshot` promotes it immediately: `advanceLaunches` moves
+    /// every pending with `atBeat <= nowBeat` into livePlayback, so the clip
+    /// goes live AT ONCE with `liveSinceBeat` anchored at the lowest playable
+    /// span start — phase-locked to the top of the song, not deferred to a
+    /// wrap. The lowest span start is itself on the quant grid (span starts
+    /// are multiples of 16 beats and every quant step divides 16), so
+    /// `launchCell`'s own boundary search queues exactly there. Stopped or
+    /// paused there is no ceiling to hit (no spans are passed), so the clock
+    /// passes through unchanged.
+    private func launchClockForLaunch(quant: LaunchQuantization)
+        -> (beat: Beats, spans: [Range<Double>]?, wrapped: Bool) {
+        let (beat, spans) = launchClock
+        guard state.isPlaying, let spans,
+              SessionGrid.nextPlayableBoundary(after: beat, quant: quant,
+                                               playableSpans: spans) == nil
+        else { return (beat, spans, false) }
+        return (Beats(spans.map(\.lowerBound).min() ?? 0), spans, true)
+    }
+
     private func launch(row: Int, col: Int) {
-        let nowBeat = Beats(Double(state.currentEngineRow) / 4.0)
-        grid.launchCell(row: row, col: col, nowBeat: nowBeat, quant: quantization)
+        let (beat, spans, wrapped) = launchClockForLaunch(quant: quantization)
+        grid.launchCell(row: row, col: col, nowBeat: beat,
+                        quant: quantization, playableSpans: spans)
+        if wrapped {
+            state.showStatus("Queued at song start — phase-locked to top of song")
+        }
+        timeline?.publishSnapshot()
     }
 
     private func launchScene(_ row: Int) {
-        let nowBeat = Beats(Double(state.currentEngineRow) / 4.0)
-        grid.launchScene(row, nowBeat: nowBeat, quant: quantization)
+        let (beat, spans, wrapped) = launchClockForLaunch(quant: quantization)
+        grid.launchScene(row, nowBeat: beat,
+                         quant: quantization, playableSpans: spans)
+        // Only an occupied scene actually queues something, so only one
+        // that launched reports the wrap.
+        let launched = (0..<grid.numCols).contains { grid.cell(row: row, col: $0)?.clip != nil }
+        if wrapped && launched {
+            state.showStatus("Queued at song start — phase-locked to top of song")
+        }
+        timeline?.publishSnapshot()
     }
 
     private func stopColumn(_ col: Int) {
-        grid.livePlayback[col] = nil
-        grid.pendingLaunches[col] = nil
+        // Route through the model: SessionGrid.stopColumn also clears
+        // `liveSinceBeat`, which the view-level map clears used to leave
+        // stale — restart constraints were then computed from dead beats.
+        grid.stopColumn(col)
+        timeline?.publishSnapshot()
     }
 
     private func stopAll() {
-        grid.livePlayback.removeAll()
-        grid.pendingLaunches.removeAll()
+        // The model has no stopAll; route every column that carries session
+        // state through SessionGrid.stopColumn so pending, live and
+        // liveSinceBeat all clear (the bare dictionary clears used to leave
+        // liveSinceBeat stale). Keying on the state maps rather than
+        // 0..<numCols also stops columns left over from a grid that shrank.
+        let cols = Set(grid.pendingLaunches.keys)
+            .union(grid.livePlayback.keys)
+            .union(grid.liveSinceBeat.keys)
+        for col in cols.sorted() {
+            grid.stopColumn(col)
+        }
+        timeline?.publishSnapshot()
     }
 
     private func addClip(row: Int, col: Int) {

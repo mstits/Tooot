@@ -84,15 +84,36 @@ public final class ModSnapshot: @unchecked Sendable {
     public let sources: [ModSource]
     public let slots:   [ModSlot]
     /// Pre-computed pointer access for the slots — keeps the evaluator
-    /// allocation-free.
+    /// allocation-free. Backed by an explicitly owned raw allocation that is
+    /// freed in `deinit`: the previous implementation escaped the base
+    /// address of a `withUnsafeBufferPointer` closure, which is formally
+    /// undefined the moment the closure returns (the array's buffer is not
+    /// guaranteed to outlive it, even for a stored `ContiguousArray`).
     public let slotsPtr: UnsafePointer<ModSlot>?
-    private let backing: ContiguousArray<ModSlot>
+    private let slotsBacking: UnsafeMutablePointer<ModSlot>?
+    private let slotsBackingCount: Int
 
     public init(sources: [ModSource], slots: [ModSlot]) {
         self.sources = sources
         self.slots = slots
-        self.backing = ContiguousArray(slots)
-        self.slotsPtr = backing.withUnsafeBufferPointer { $0.baseAddress }
+        if slots.isEmpty {
+            self.slotsBacking = nil
+            self.slotsBackingCount = 0
+            self.slotsPtr = nil
+        } else {
+            let p = UnsafeMutablePointer<ModSlot>.allocate(capacity: slots.count)
+            p.initialize(from: slots, count: slots.count)
+            self.slotsBacking = p
+            self.slotsBackingCount = slots.count
+            self.slotsPtr = UnsafePointer(p)
+        }
+    }
+
+    deinit {
+        if let p = slotsBacking {
+            p.deinitialize(count: slotsBackingCount)
+            p.deallocate()
+        }
     }
 
     public static let empty = ModSnapshot(sources: [], slots: [])

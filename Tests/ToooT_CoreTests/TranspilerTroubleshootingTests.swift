@@ -9,8 +9,13 @@ final class TranspilerTroubleshootingTests: XCTestCase {
     
     @MainActor
     func testLoadAndTranspileMod() async throws {
-        let modURL = URL(fileURLWithPath: "../Examples/Carbon Example/small MOD Music.mod")
-        print("🔍 Attempting to load MOD file from: \(modURL.path)")
+        // Generated at runtime — no dependence on repo-relative example files
+        // that only exist on one machine's checkout layout.
+        let modURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tooot_transpile_fixture.mod")
+        try MODFixture.write(to: modURL, patterns: 3, noteEveryRow: true)
+        defer { try? FileManager.default.removeItem(at: modURL) }
+        print("🔍 Using generated MOD fixture at: \(modURL.path)")
         
         let transpiler = FormatTranspiler(sourceURL: modURL)
         let instrumentMap = transpiler.parseInstruments(from: modURL)
@@ -75,6 +80,8 @@ final class TranspilerTroubleshootingTests: XCTestCase {
         }
         
         print("🔍 Total Non-Zero Samples generated: \(totalNonZero)")
+        XCTAssertGreaterThan(totalNonZero, 0,
+                             "Engine must produce audio from the transpiled fixture")
         
         // Cleanup
         slab.deallocate()

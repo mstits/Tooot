@@ -10,9 +10,11 @@
 
 import XCTest
 import Accelerate
+import AudioToolbox
 @testable import ToooT_Core
 @testable import ToooT_Plugins
 @testable import ToooT_IO
+@testable import ToooT_UI
 
 final class MasterMeterTests: XCTestCase {
 

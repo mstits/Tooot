@@ -1,7 +1,7 @@
 /*
  *  PROJECT ToooT (ToooT_Core)
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
- *  64-bit Summing Engine for macOS 16.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
+ *  64-bit Summing Engine for macOS 15+ (minimum per Package.swift).
  */
 
 import Foundation

@@ -1,6 +1,6 @@
 /*
- *  NextGenTracker (LegacyTracker 2026)
- *  Copyright (c) 2026. All rights reserved.
+ *  PROJECT ToooT (ToooT_IO)
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
  *  Low-level binary parsing engine.
  */
 

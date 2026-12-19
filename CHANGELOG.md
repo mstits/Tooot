@@ -7,6 +7,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Offline/realtime render-parity harness** — `ToooT_Core/RenderParity.swift`
+  builds a deterministic project (looping saw bank, per-channel instruments,
+  retrigger grid) and drives it through all three render paths — the
+  realtime render block, `renderOffline` and `renderOfflineConcurrent` —
+  with identical `maxFrames` chunking, resetting transport + mix state
+  between passes. `RenderParityHarness.compare/peak` report max-abs and rms
+  difference over an in-song comparison window. UAT §74 pins realtime vs
+  serial offline bit-exact (with sidechain, PDC and aux sends quiescent the
+  two paths execute the identical operation sequence, so any nonzero diff
+  is a real parity bug), §75 pins the D-10 master-chain flags on both
+  offline paths, §76 extends the serial-vs-concurrent 1e-3 fp-reorder bound
+  to a longer window, and §77 asserts the D-36 bus-return ordering (offline
+  bus returns summed pre-master-stage, scaling 1:1 with busVolumes and with
+  masterVolume × 0.5; live engine block leaves bus summing to the wrapper).
 - **Session-view live-cell render path** — `SongSnapshot.sessionLive`
   carries a render-thread-safe `[SessionLiveSnapshot.Cell]` derived from
   `SessionGrid.livePlayback` + per-column `liveSinceBeat`. The render path
@@ -91,6 +105,43 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the master + bus accumulators. Defaults to off; flip the flag to opt in.
   UAT 63 covers the scheduler primitive (full dispatch coverage, slot
   ownership, prompt teardown, post-stop fallback).
+
+### Changed
+- **Documentation honesty pass.** `.it` / `.s3m` import now refuses with
+  a clear not-supported status instead of parsing garbage through the MOD
+  reader (only `.xm` has a real pattern parser in `FormatTranspiler`), and
+  README / Help / roadmap claims were reconciled against the code:
+  format lists, plugin-delay compensation, per-channel insert status,
+  arrangement/session UI reachability, and the starter-kit catalog.
+  Deferred engine/UI work is now tracked line-by-line in
+  `docs/KNOWN-ISSUES.md`. All fabricated `Apple Core Audio` source-file
+  copyright headers were replaced with the project's real MIT notice.
+
+### Fixed
+- **Metronome missing from the concurrent offline render (D-10).**
+  `renderOfflineConcurrent` — the path `AudioHost.exportAudio` drives for
+  every plain bounce — had no metronome summing stage, while `renderOffline`
+  and the realtime render block both had one, so "render with click"
+  exports silently lost the click (and the flag parity UAT was about to
+  assert did not exist). The stage now runs in the concurrent path at the
+  same position as the serial path (after the bus-return sum, before the
+  master-volume scaling), with the identical per-sample phase/decay
+  trajectory; UAT §75 pins the flag on all three paths.
+- **Session-grid launches quantized into unplayed patterns.** A launch
+  quantized at a boundary inside a pattern the order list skips (order
+  [0,1,3], bar-quantized at beat 30 → boundary 32 opens unplayed pattern 2)
+  sat pending until a later played pattern's beats passed it — firing many
+  bars late with `liveSinceBeat` anchored in the skipped span, so the clip
+  started mid-loop, while the publish gate ticked every frame in the
+  meantime. `SessionGrid.nextPlayableBoundary(after:quant:playableSpans:)`
+  steps the boundary one quant interval per skipped span to the first
+  boundary the playhead actually crosses (beat 48 here), and returns nil
+  when no playable boundary remains below the highest played pattern's end
+  — the launch is dropped then, matching the past-ceiling drop
+  `Timeline.syncEngineToUI` already applies. The session view supplies the
+  spans (pattern p covers [p·16, p·16+16), from the first `songLength`
+  order entries, floored at 0 like the render's order lookup, with fallback
+  pattern 0 joining when the list is shorter than songLength).
 
 ### Changed
 - **UATRunner — section reorder + timeouts.** `§15` (60-second openmpt A/B
@@ -206,8 +257,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the Core lane format inline).
 - **MAD metadata + thumbnail extractors** — `MADMetadataReader.read`
   returns title, format, pattern/channel/instrument counts, and
-  instrument names from `.mad` and classic `.mod`/`.xm`/`.it`/`.s3m`
-  files. `MADThumbnail.renderPNG` renders a tile-style preview of the
+  instrument names from `.mad` and classic `.mod` files (other tracker
+  formats return nil).
+  `MADThumbnail.renderPNG` renders a tile-style preview of the
   first pattern via CoreGraphics + ImageIO. Pure Foundation — drops
   into a Quick Look `.appex` or Spotlight `.mdimporter` extension
   target unmodified. Recipes in `docs/MAD_QUICKLOOK_SPOTLIGHT.md`.
@@ -218,10 +270,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ColdLaunch` for filtering in Instruments.app.
 - **`exportAudio` switched to multi-core path** —
   `renderOfflineConcurrent` parallelizes voice processing across
-  cores using a per-voice scratch pool. Bit-exact-modulo-fp-reorder
-  parity with the serial path, verified by UAT 53.
+  cores using a per-voice scratch pool. Parity with the serial path
+  within the fp32 sum-reorder bound, verified by UAT 53.
 - **UAT 53 rewritten** as a real serial-vs-concurrent parity test
-  (16 simultaneous voices on saw samples; max diff < 1e-6). Replaces
+  (16 simultaneous voices on saw samples; max diff < 1e-3). Replaces
   the previous silent-input no-op.
 - **UAT 55** — automation snapshot lifecycle stress: 500 atomic swaps
   with a concurrent reader thread driving `renderOffline` calls;
@@ -229,6 +281,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `processDeallocations` drains.
 
 ### Fixed
+- **Un-promotable session launches pinned the 30 Hz UI rebuild** —
+  `Timeline.syncEngineToUI` published a full snapshot every tick while
+  `SessionGrid.pendingLaunches` was non-empty, but a launch queued at or
+  past the last beat the transport can reach (queued while stopped, or
+  quantized past the song's end — the live render wraps to order 0 there)
+  can never promote, so one such entry held the events-span snapshot
+  memcpy at 30 Hz for the rest of the session. The publish trigger now
+  also requires `state.isPlaying` (a frozen playhead cannot cross a
+  boundary; queued launches survive pause), launches beyond the
+  order-list-derived reachable ceiling are dropped each tick, and
+  `Timeline.stop` clears the queue along with the playhead rewind.
 - **Scratch-slot collision in `renderOfflineConcurrent`** —
   per-voice scratch slots were allocated as `idx % voiceThreadSlots`
   with `voiceThreadSlots = 8`. `concurrentPerform` doesn't pin
@@ -302,7 +365,9 @@ First major release. ~15 000 lines of new, tested code.
 
 ### Plugin hosting
 - CLAP host (BSD-3, MIT-compatible) — real-time-safe, modern ABI.
-  u-he / FabFilter / Arturia / Surge XT supported.
+  Discovery, load and real-time process ship; the extension surface is
+  minimal (notes, transport and timing callbacks unimplemented — see
+  `docs/PLUGINS.md`), and no specific vendor build is claimed tested.
 - VST3 host — direct Steinberg SDK integration (no JUCE dependency).
 - AUv3 host — per-channel insert chains (4 inserts + 1 instrument
   per channel) and bus inserts on the 4 aux buses.
@@ -323,7 +388,9 @@ First major release. ~15 000 lines of new, tested code.
   launch.
 - Piano Roll with CC lanes (velocity / mod / expression / pan /
   pitch bend).
-- MIDI 2.0 MPE — per-note pitch bend + pressure with voice tracking.
+- MIDI 2.0 MPE — per-note pitch bend + pressure parsed into the event
+  model (the live render path consumes note-on / note-off today; see
+  `docs/KNOWN-ISSUES.md` D-53).
 - Arpeggiator — 6 modes with hold, octaves, gate probability.
 - Music theory — 16 scales, 14 chord qualities, frequency-domain
   quantization.
@@ -340,7 +407,10 @@ First major release. ~15 000 lines of new, tested code.
   relaunch.
 - JavaScript scripting via JavaScriptCore.
 - Text-to-speech via AVSpeechSynthesizer + `/usr/bin/say`.
-- Starter content — 32 in-code synthesized instruments.
+- Starter content — 32 in-code synthesized instruments
+  (`StarterContent.swift`; note: this catalogue is not wired into any
+  runtime load path today — the shipped templates synthesize their own
+  instruments instead).
 - Template projects — Blank / Drum Starter / Ambient Pad /
   Techno Basic.
 - MIDI panic (⌘.) — transport stop + all-notes-off.
@@ -366,8 +436,8 @@ brew tap mstits/tooot
 brew install --cask tooot
 ```
 
-Or download the DMG and drag to Applications. macOS 14+, Apple
-Silicon.
+Or download the DMG and drag to Applications. macOS 15+, Apple
+Silicon (the minimum `Package.swift` declares).
 
 [Unreleased]: https://github.com/mstits/Tooot/compare/v2.0.1...HEAD
 [2.0.1]: https://github.com/mstits/Tooot/releases/tag/v2.0.1

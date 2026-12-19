@@ -1,7 +1,7 @@
 /*
  *  PROJECT ToooT (ToooT_UI)
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
- *  Document Architecture for Native macOS 16 Integration.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
+ *  Document Architecture for Native macOS 15+ Integration (minimum per Package.swift).
  */
 
 import SwiftUI

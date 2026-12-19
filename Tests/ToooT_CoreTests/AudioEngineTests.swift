@@ -3,9 +3,6 @@ import Accelerate
 @testable import ToooT_Core
 
 final class AudioEngineTests: XCTestCase {
-    func testEngineInitialization() throws {
-        XCTAssertTrue(true, "Placeholder initialization test passed.")
-    }
 
     func testTrackerEventBufferPass() {
         let buffer = AtomicRingBuffer<TrackerEvent>(capacity: 16)

@@ -39,7 +39,11 @@ public enum MADThumbnail {
             densityGrid = madDensityGrid(data: data) ?? emptyGrid()
         } else if data.count >= 1084,
                   let marker = String(data: data[1080..<1084], encoding: .ascii),
-                  marker.first != nil {
+                  // Known-marker validation (D-74): `marker.first != nil` let
+                  // any corrupt MAD file fall into the MOD branch and render
+                  // as a garbage MOD grid; the same gate the parser uses now
+                  // decides MOD-ness.
+                  MADParser.isKnownMODMarker(marker) {
             densityGrid = modDensityGrid(data: data, marker: marker) ?? emptyGrid()
         } else {
             return nil
@@ -115,8 +119,17 @@ public enum MADThumbnail {
         let metaOffset = 4 + 32 + 239 + 3 + 8 + 3 + 3
         guard data.count > metaOffset + 5 + 999 else { return nil }
         let numPat = Int(data[metaOffset])
-        let numChn = Int(data[metaOffset + 1])
-        guard numPat > 0, numChn > 0 else { return nil }
+        // Version-aware channel count (D-68 parity with the parser): version
+        // 3 files store the 16-bit count across bytes 292+290 of this view
+        // (file bytes 293 and 291); older files read the single byte.
+        let formatVersion = Int(data[metaOffset + 2])
+        let numChn: Int
+        if formatVersion >= 3 {
+            numChn = Int(data[metaOffset + 1]) | (Int(data[metaOffset - 1]) << 8)
+        } else {
+            numChn = Int(data[metaOffset + 1])
+        }
+        guard numPat > 0, numChn > 0, numChn <= kMaxChannels else { return nil }
 
         // First pattern only — preview is meant to be glanceable.
         let patStart = metaOffset + 5 + 999
@@ -140,20 +153,9 @@ public enum MADThumbnail {
     }
 
     private static func modDensityGrid(data: Data, marker: String) -> [[Float]]? {
-        let knownChannels: [String: Int] = [
-            "M.K.": 4, "M!K!": 4, "FLT4": 4, "4CHN": 4,
-            "6CHN": 6, "FLT8": 8, "8CHN": 8, "2CHN": 2
-        ]
-        let cols: Int
-        if let known = knownChannels[marker] {
-            cols = known
-        } else if let n = Int(marker.prefix(2)), n > 0 {
-            cols = n
-        } else if let n = Int(marker.prefix(1)), n > 0 {
-            cols = n
-        } else {
-            cols = 4
-        }
+        // Shared channel-count decode — the parser's marker table is the one
+        // source of truth instead of a private copy that can drift.
+        let cols = MADParser.modChannelCount(marker)
         guard cols > 0 else { return nil }
 
         let patOffset = 1084

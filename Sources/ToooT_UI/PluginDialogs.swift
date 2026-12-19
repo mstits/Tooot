@@ -1,6 +1,6 @@
 /*
  *  PROJECT ToooT (ToooT_UI)
- *  Copyright (c) 2026 Apple Core Audio / Pro Apps Division.
+ *  Copyright (c) 2026 mstits. Released under the MIT License (see LICENSE).
  *  Plugin UI Dialogs mapping to Offline DSP and Pattern Modifiers.
  */
 
@@ -61,6 +61,12 @@ struct ExternalInstrumentDialog: View {
     @State private var vst3Plugins: [String] = []
     @State private var searchText = ""
     @State private var filterNI = false
+    // D-83: load outcomes arrive via AudioHost.pluginLoadResultNotification —
+    // the token below observes them for this dialog's lifetime, and
+    // pendingIsVST3 records which kind of load is in flight so the result's
+    // slot id ("<channel>_inst" / "<channel>_vst3") can be matched exactly.
+    @State private var loadResultToken: (any NSObjectProtocol)?
+    @State private var pendingIsVST3 = false
     
     var body: some View {
         let auInstruments = timeline?.hostManager.availablePlugins.filter { $0.audioComponentDescription.componentType == kAudioUnitType_MusicDevice } ?? []
@@ -149,28 +155,57 @@ struct ExternalInstrumentDialog: View {
         }
         .onAppear {
             vst3Plugins = VST3Host.discoverPlugins()
+            // D-83: dialog state is driven by the host's load-result
+            // notification, not a timer — the 800 ms sleep + unconditional
+            // "LOADED" reported success for failed loads.
+            loadResultToken = NotificationCenter.default.addObserver(
+                forName: AudioHost.pluginLoadResultNotification, object: nil, queue: .main
+            ) { note in
+                guard let result = note.object as? AudioHost.PluginLoadResult else { return }
+                Task { @MainActor in
+                    guard isLoading, result.channel == state.selectedChannel,
+                          result.slotID == "\(state.selectedChannel)_\(pendingIsVST3 ? "vst3" : "inst")"
+                    else { return }
+                    isLoading = false
+                    state.activePluginDialog = nil
+                    state.showStatus(result.success
+                                     ? "Loaded \(result.message)"
+                                     : "LOAD FAILED: \(result.message)")
+                }
+            }
+        }
+        .onDisappear {
+            if let token = loadResultToken {
+                NotificationCenter.default.removeObserver(token)
+                loadResultToken = nil
+            }
         }
     }
-    
+
     private func loadAU(_ component: AVAudioUnitComponent) {
         isLoading = true
-        Task {
-            NotificationCenter.default.post(name: NSNotification.Name("LoadExternalPlugin"), object: (component.audioComponentDescription, state.selectedChannel))
-            try? await Task.sleep(nanoseconds: 800_000_000)
-            isLoading = false
-            state.activePluginDialog = nil
-            state.showStatus("LOADED: \(component.name)")
-        }
+        pendingIsVST3 = false
+        NotificationCenter.default.post(name: NSNotification.Name("LoadExternalPlugin"), object: (component.audioComponentDescription, state.selectedChannel))
+        armResultTimeout()
     }
-    
+
     private func loadVST3(_ path: String) {
         isLoading = true
-        Task {
-            NotificationCenter.default.post(name: NSNotification.Name("LoadVST3Plugin"), object: (path, state.selectedChannel))
-            try? await Task.sleep(nanoseconds: 800_000_000)
-            isLoading = false
-            state.activePluginDialog = nil
-            state.showStatus("LOADED VST3: \((path as NSString).lastPathComponent)")
+        pendingIsVST3 = true
+        NotificationCenter.default.post(name: NSNotification.Name("LoadVST3Plugin"), object: (path, state.selectedChannel))
+        armResultTimeout()
+    }
+
+    /// D-83 safety net: a load that never produces a result notification
+    /// (host torn down, guard refusal) would leave the spinner running
+    /// forever — end it and say so.
+    private func armResultTimeout() {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            if isLoading {
+                isLoading = false
+                state.showStatus("Plugin load timed out — no result from the plugin host")
+            }
         }
     }
 }
@@ -292,9 +327,10 @@ struct EchoDialog: View {
             Text("Delay (ms): \(Int(delayMs))"); Slider(value: $delayMs, in: 10...1000)
             Text("Feedback: \(String(format: "%.2f", feedback))"); Slider(value: $feedback, in: 0...0.99)
             Button("Apply to Current Instrument") {
-                if let bank = timeline?.audioEngine?.sampleBank {
-                    let delaySamples = Int((delayMs / 1000.0) * 44100.0)
-                    OfflineDSP.echo(bank: bank, offset: state.instruments[state.selectedInstrument]?.regions.0.offset ?? 0, length: state.instruments[state.selectedInstrument]?.regions.0.length ?? 0, delaySamples: delaySamples, feedback: feedback)
+                if let engine = timeline?.audioEngine {
+                    let bank = engine.sampleBank
+                    // Delay is sized at the engine's real rate, not 44.1 kHz (D-67).
+                    OfflineDSP.echo(bank: bank, offset: state.instruments[state.selectedInstrument]?.regions.0.offset ?? 0, length: state.instruments[state.selectedInstrument]?.regions.0.length ?? 0, delayMs: delayMs, sampleRate: engine.sampleRate, feedback: feedback)
                     state.textureInvalidationTrigger += 1
                     state.activePluginDialog = nil
                 }
@@ -319,18 +355,55 @@ struct ToneGeneratorDialog: View {
                 Text("Tri").tag(OfflineDSP.WaveType.triangle)
             }.pickerStyle(.segmented)
             Button("Generate in Current Instrument") {
-                if let bank = timeline?.audioEngine?.sampleBank {
+                if let engine = timeline?.audioEngine {
+                    let bank = engine.sampleBank
                     let targetLength = 44100 * 2
                     var targetOffset = 0
+                    var regenerateInPlace = false
                     if let inst = state.instruments[state.selectedInstrument], inst.regionCount > 0 {
-                        targetOffset = inst.regions.0.offset
-                    } else {
-                        targetOffset = state.instruments.values.reduce(0) { max($0, $1.regionCount > 0 ? $1.regions.0.offset + $1.regions.0.length : 0) }
+                        let reg = inst.regions.0
+                        // In-place regeneration must fit INSIDE the region the
+                        // caller owns — the old check only bounded against
+                        // totalSamples, so a MOD-loaded instrument with a
+                        // few-thousand-frame region got 88 200 floats written
+                        // from its start, clobbering the packed regions that
+                        // follow in the parser half. A parser-half region
+                        // (offset < parserCapacity) must also not spill across
+                        // parserCapacity into the reserved dynamic half;
+                        // dynamic-half regions are already bounded by the slab
+                        // end via reserve(). Anything else falls through to
+                        // reserve() below.
+                        let fitsInOwnedRegion = targetLength <= reg.length &&
+                            (reg.offset >= bank.parserCapacity ||
+                             reg.offset + targetLength <= bank.parserCapacity)
+                        if fitsInOwnedRegion {
+                            targetOffset = reg.offset
+                            regenerateInPlace = true
+                        }
                     }
-                    OfflineDSP.generateTone(bank: bank, offset: targetOffset, length: targetLength, frequency: frequency, type: waveType)
+                    if !regenerateInPlace {
+                        // No owned region (or it can't hold the tone): claim a
+                        // fresh dynamic-bank region. The legacy
+                        // max(offset+length) idiom can land inside reserved
+                        // take/bank regions and corrupt them.
+                        guard let reserved = bank.reserve(count: targetLength) else {
+                            state.showStatus("Sample bank full — cannot generate tone")
+                            return
+                        }
+                        targetOffset = reserved
+                    }
+                    // Phase ramp is sized at the engine's real rate, not the
+                    // 44.1 kHz default that bakes a wrong pitch elsewhere (D-67).
+                    OfflineDSP.generateTone(bank: bank, offset: targetOffset, length: targetLength, frequency: frequency, type: waveType, sampleRate: engine.sampleRate)
                     var inst = state.instruments[state.selectedInstrument] ?? Instrument()
                     inst.nameString = "Tone \(Int(frequency))Hz"
-                    inst.setSingleRegion(SampleRegion(offset: targetOffset, length: targetLength))
+                    // V4-4: the tone was rendered at the engine's rate, so
+                    // that is the content rate the region carries — dispatch
+                    // triggers through it (1× at note 60, note-transposed
+                    // above) instead of the legacy raw-step fallback that
+                    // dragged the multi-second recording to sub-audio speeds.
+                    inst.setSingleRegion(SampleRegion(offset: targetOffset, length: targetLength,
+                                                      naturalRateHz: Float(engine.sampleRate)))
                     state.instruments[state.selectedInstrument] = inst
                     timeline?.publishSnapshot()
                     state.textureInvalidationTrigger += 1
@@ -388,6 +461,8 @@ struct NoteTranslateDialog: View {
         VStack {
             Text("Shift Semitones: \(Int(semitones))"); Slider(value: $semitones, in: -24...24, step: 1)
             Button("Apply to Entire Pattern") {
+                // Capture before mutating — one pattern grid, undoable.
+                state.snapshotForUndo(label: "Note Translate")
                 PatternDSP.noteTranslate(snapshot: state.sequencerData.events, startRow: state.currentPattern * 64, endRow: (state.currentPattern * 64) + 63, semitones: semitones)
                 timeline?.publishSnapshot()
                 state.textureInvalidationTrigger += 1
@@ -408,6 +483,8 @@ struct FadeVolumeDialog: View {
             Text("Start Volume: \(Int(startVolume * 100))%"); Slider(value: $startVolume, in: 0...1.0)
             Text("End Volume: \(Int(endVolume * 100))%"); Slider(value: $endVolume, in: 0...1.0)
             Button("Apply to Current Pattern") {
+                // Capture before mutating — one pattern grid, undoable.
+                state.snapshotForUndo(label: "Fade Volume")
                 PatternDSP.fadeVolume(snapshot: state.sequencerData.events, startRow: state.currentPattern * 64, endRow: (state.currentPattern * 64) + 63, startVolume: startVolume, endVolume: endVolume)
                 timeline?.publishSnapshot()
                 state.textureInvalidationTrigger += 1
@@ -428,6 +505,8 @@ struct FadeNoteDialog: View {
             Text("Start Freq: \(Int(startFreq)) Hz"); Slider(value: $startFreq, in: 20...5000)
             Text("End Freq: \(Int(endFreq)) Hz"); Slider(value: $endFreq, in: 20...5000)
             Button("Apply to Current Pattern") {
+                // Capture before mutating — one pattern grid, undoable.
+                state.snapshotForUndo(label: "Fade Note")
                 PatternDSP.fadeNote(snapshot: state.sequencerData.events, startRow: state.currentPattern * 64, endRow: (state.currentPattern * 64) + 63, startFrequency: startFreq, endFrequency: endFreq, instrument: UInt8(state.selectedInstrument), channel: UInt8(state.cursorX))
                 timeline?.publishSnapshot()
                 state.textureInvalidationTrigger += 1
@@ -454,6 +533,8 @@ struct ComplexFadeDialog: View {
                          Text("End Freq: \(Int(endFreq))"); Slider(value: $endFreq, in: 20...5000) }
             }
             Button("Apply Complex Fade") {
+                // One capture for both mutations — a single undo step.
+                state.snapshotForUndo(label: "Complex Fade")
                 let sRow = state.currentPattern * 64, eRow = sRow + 63, ch = UInt8(state.cursorX)
                 PatternDSP.fadeVolume(snapshot: state.sequencerData.events, startRow: sRow, endRow: eRow, startVolume: startVol, endVolume: endVol, channel: ch)
                 PatternDSP.fadeNote(snapshot: state.sequencerData.events, startRow: sRow, endRow: eRow, startFrequency: startFreq, endFrequency: endFreq, instrument: UInt8(state.selectedInstrument), channel: ch)
@@ -473,6 +554,8 @@ struct PropagateDialog: View {
         VStack {
             Text("Propagate Row 0 to Entire Pattern?")
             Button("Apply to Current Pattern") {
+                // Capture before mutating — one pattern grid, undoable.
+                state.snapshotForUndo(label: "Propagate")
                 PatternDSP.propagate(snapshot: state.sequencerData.events, startRow: state.currentPattern * 64, endRow: (state.currentPattern * 64) + 63)
                 timeline?.publishSnapshot()
                 state.textureInvalidationTrigger += 1
@@ -490,6 +573,8 @@ struct RevertDialog: View {
         VStack {
             Text("Revert (Reverse) Current Pattern?")
             Button("Apply to Current Pattern") {
+                // Capture before mutating — one pattern grid, undoable.
+                state.snapshotForUndo(label: "Revert")
                 PatternDSP.revert(snapshot: state.sequencerData.events, startRow: state.currentPattern * 64, endRow: (state.currentPattern * 64) + 63)
                 timeline?.publishSnapshot()
                 state.textureInvalidationTrigger += 1
@@ -629,7 +714,7 @@ struct IODialog: View {
         case .ioWave:            return "Load WAVE Sample"
         case .ioXI:              return "Load FastTracker XI Instrument"
         case .ioPAT:             return "Load Gravis PAT Sample"
-        case .ioMINs:            return "Load LegacyTracker MIN Sample"
+        case .ioMINs:            return "Load Sample (Audio File)"
         case .ioSys7:            return "Load System 7 Sound"
         case .ioQuickTime:       return "Load Audio from Movie"
         default:                 return actionType.rawValue.capitalized
@@ -639,7 +724,7 @@ struct IODialog: View {
     private var subtitle: String {
         switch actionType {
         case .importMIDI:        return "Parse note events from a Standard MIDI File (.mid) into the current pattern."
-        case .importClassicApp:  return "Load a .mod, .mad, .xm or .it file as the current song."
+        case .importClassicApp:  return "Load a .mad, .mod or .xm file as the current song."
         case .ioAIFF, .ioWave, .ioXI, .ioPAT, .ioMINs, .ioSys7:
             return "Loads the file into the currently selected instrument slot (\(state.selectedInstrument))."
         case .ioQuickTime:
@@ -671,12 +756,28 @@ struct IODialog: View {
 
     private func chooseTrackerFile() {
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.item]; panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url { state.activePluginDialog = nil; NotificationCenter.default.post(name: NSNotification.Name("LoadModFileURL"), object: url) }
+        if panel.runModal() == .OK, let url = panel.url {
+            state.activePluginDialog = nil
+            // D-90: load into this dialog's window — payload in userInfo,
+            // `object` = the routing instance UUID (nil = legacy broadcast
+            // if no registered document window is in play).
+            NotificationCenter.default.post(
+                name: NSNotification.Name("LoadModFileURL"),
+                object: WindowDocumentRegistry.shared.keyWindowInstanceID(),
+                userInfo: ["url": url])
+        }
     }
 
     private func chooseAudioFile() {
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.audio, .movie]; panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url { state.activePluginDialog = nil; NotificationCenter.default.post(name: NSNotification.Name("LoadInstrumentFile"), object: url) }
+        if panel.runModal() == .OK, let url = panel.url {
+            state.activePluginDialog = nil
+            // D-90: route to this dialog's window (payload in userInfo).
+            NotificationCenter.default.post(
+                name: NSNotification.Name("LoadInstrumentFile"),
+                object: WindowDocumentRegistry.shared.keyWindowInstanceID(),
+                userInfo: ["url": url])
+        }
     }
 
     private func importMIDI(from url: URL) {
@@ -684,6 +785,11 @@ struct IODialog: View {
             state.showStatus("Invalid MIDI file"); return
         }
         let ticksPerQN = max(1, Int(data[12]) << 8 | Int(data[13]))
+        // Slab-scope capture before mutating: imported notes can land in any
+        // of the 100 patterns (row < 64*100 below), so a single-pattern grid
+        // would leave notes behind on undo. A note-less file still pushes an
+        // entry — undoing it restores identical state.
+        state.snapshotForUndo(scope: .slab, label: "Import MIDI")
         var offset = 14; var noteCounts = 0; var maxChannelUsed = 0
         while offset + 8 <= data.count {
             guard String(bytes: data[offset..<offset+4], encoding: .ascii) == "MTrk" else {
