@@ -243,7 +243,7 @@ extension HelpSection {
             .paragraph("ToooT is a native macOS DAW built on Swift 6 + CoreAudio. It is **MIT-licensed**, **AUv3-hosting**, and combines the **tracker** paradigm (pattern grid, channel events) with a **linear arrangement** (clips on tracks) and a **session view** (Ableton-style clip launcher)."),
             .heading("First five minutes"),
             .bullets([
-                "Press **⌘N** for a new project, or **⌘O** to open an existing `.mad`, `.mod`, or `.xm`.",
+                "Press **⌘N** for a new project, or **⌘O** to open an existing `.mad`, `.mod`, `.xm`, or `.mid`.",
                 "**Space** plays/pauses; **⌘.** stops and panics every voice.",
                 "Click any tab in the toolbar to switch surfaces — Sequencer, Mastering, DSP Rack, Spatial 3D, etc.",
                 "**⌘K** opens the command palette — every action in the app, fuzzy-find by name."
@@ -267,7 +267,7 @@ extension HelpSection {
             .heading("File"),
             .keyTable([
                 .init("⌘N", "New tracker document"),
-                .init("⌘O", "Open `.mad` / `.mod` / `.xm`"),
+                .init("⌘O", "Open `.mad` / `.mod` / `.xm` / `.mid`"),
                 .init("⌘E", "Export master WAV"),
                 .init("⌘⇧E", "Export stems (per-channel WAVs)"),
             ]),
@@ -297,6 +297,7 @@ extension HelpSection {
             .bullets([
                 "`.mad` — ToooT-native format (MADK / MADG / Tooo signatures). Round-trips losslessly.",
                 "`.mod` / `.xm` — classic tracker formats. Read-only for now; export back to `.mad` to round-trip.",
+                "`.mid`: MIDI files open as a new song with one simple instrument per part. Save as `.mad` to keep your changes.",
                 "`.it` / `.s3m` — **not supported yet**. Import refuses them with a clear status instead of parsing garbage.",
             ]),
             .heading("Audio import / export"),
