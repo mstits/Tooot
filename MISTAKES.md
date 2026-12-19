@@ -4,6 +4,20 @@ Evidence log, newest first. Four fields per entry, with a bracketed tag for the
 root-cause family. Once the file passes six entries, a script derives a tally
 table at the top.
 
+## 2026-12-19 [actor-isolation] App crashed on the first MIDI message
+
+- **What happened:** The app died with SIGTRAP in
+  `AudioHost.installHostedInstrumentMIDIMirror()` when a MIDI message arrived.
+  The build and every suite had passed on b07ba4d.
+- **Root cause:** The receive block was written inline in a method of a
+  `@MainActor` class, so it inherited main-actor isolation. CoreMIDI calls it on
+  its own thread, and the Swift 6 runtime traps. The compiler gives no warning.
+- **Consequence:** Any MIDI input crashed the app during the listening check.
+  The bug was only on the PR branch and never reached main.
+- **Prevention:** Build blocks for CoreMIDI, CoreAudio and other system threads
+  in a `nonisolated` function or mark them `@Sendable`, and test them from a
+  background thread.
+
 ## 2026-12-19 [unverified-claim] Engine-verification branch pushed without a build
 
 - **What happened:** 5c55ea2 (84 files) was opened as PR 1 without ever being

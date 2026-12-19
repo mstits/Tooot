@@ -1589,8 +1589,25 @@ public final class AudioHost {
             return
         }
         status = MIDIInputPortCreateWithProtocol(
-            hostedMidiClient, "ToooT Hosted-Instrument In" as CFString, ._1_0, &hostedMidiInPort
-        ) { eventList, _ in
+            hostedMidiClient, "ToooT Hosted-Instrument In" as CFString, ._1_0, &hostedMidiInPort,
+            Self.hostedMIDIReceiveBlock(ring: ring))
+        guard status == noErr else {
+            hostLog.error("hosted-instrument MIDI: MIDIInputPortCreateWithProtocol failed (status \(status))")
+            return
+        }
+        for i in 0..<MIDIGetNumberOfSources() {
+            MIDIPortConnectSource(hostedMidiInPort, MIDIGetSource(i), nil)
+        }
+    }
+
+    /// CoreMIDI calls this block on its own thread. It has to be built in a
+    /// nonisolated context: a closure written inside a method of this
+    /// @MainActor class inherits main-actor isolation, and the runtime traps
+    /// when CoreMIDI calls it off the main thread.
+    nonisolated static func hostedMIDIReceiveBlock(
+        ring: AtomicRingBuffer<HostedMIDIEvent>
+    ) -> MIDIReceiveBlock {
+        return { eventList, _ in
             // Decode UMP MIDI 1.0 words into raw MIDI bytes and stage them for
             // the render thread. Allocation-free: HostedMIDIEvent is a plain
             // struct and the ring push is lock-free; a full ring drops the
@@ -1634,13 +1651,6 @@ public final class AudioHost {
                 pkt = UnsafeRawPointer(pkt).advanced(by: 12 + 4 * wordCount)
                     .assumingMemoryBound(to: MIDIEventPacket.self)
             }
-        }
-        guard status == noErr else {
-            hostLog.error("hosted-instrument MIDI: MIDIInputPortCreateWithProtocol failed (status \(status))")
-            return
-        }
-        for i in 0..<MIDIGetNumberOfSources() {
-            MIDIPortConnectSource(hostedMidiInPort, MIDIGetSource(i), nil)
         }
     }
 
