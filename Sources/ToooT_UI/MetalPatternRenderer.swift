@@ -350,11 +350,11 @@ final class TrackerGridEditView: MTKView {
 
     override var acceptsFirstResponder: Bool { true }
 
-    override func keyDown(_ event: NSEvent) {
-        if onKeyDown?(event) != true { super.keyDown(event) }
+    override func keyDown(with event: NSEvent) {
+        if onKeyDown?(event) != true { super.keyDown(with: event) }
     }
 
-    override func mouseDown(_ event: NSEvent) {
+    override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         onMouseDown?(convert(event.locationInWindow, from: nil))
     }

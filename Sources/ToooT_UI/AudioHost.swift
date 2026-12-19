@@ -1099,7 +1099,7 @@ public final class AudioHost {
     /// contributions and publishes it to the render node's PDC ring.
     private func publishChannelLatency(channel: Int) {
         let total = channelLatencyContributions[channel]?.values.reduce(0, +) ?? 0
-        renderNode?.setChannelLatency(channel: channel, samples: Int32(min(total, Int32.max)))
+        renderNode?.setChannelLatency(channel: channel, samples: Int32(clamping: total))
     }
 
     /// D-82: recomputes the bus-side PDC from the current per-bus latency
@@ -1122,7 +1122,7 @@ public final class AudioHost {
         for b in 0..<kAuxBusCount {
             wrapper.publishBusPDC(bus: b,
                                   compensationSamples: Int32(maxTotal - totals[b]),
-                                  masterSamples: Int32(min(maxTotal, Int32.max)))
+                                  masterSamples: Int32(clamping: maxTotal))
         }
     }
 
@@ -1735,7 +1735,9 @@ public final class AudioHost {
         // engine plays instead of the bare order list.
         let snap = Timeline.buildSongSnapshot(from: state)
 
-        let offlineState: UnsafeMutablePointer<EngineSharedState> = .allocate(capacity: 1)
+        // Owned by this call and only touched by the detached render while it is awaited.
+
+        nonisolated(unsafe) let offlineState: UnsafeMutablePointer<EngineSharedState> = .allocate(capacity: 1)
         offlineState.initialize(to: EngineSharedState())
         offlineState.pointee.bpm          = Int32(state.bpm)
         offlineState.pointee.ticksPerRow  = Int32(state.ticksPerRow)
@@ -2306,7 +2308,7 @@ public final class AudioHost {
     /// and CLAP alike — with the REAL outcome, so dialog/UI surfaces can end
     /// their spinner and set status from the result instead of assuming
     /// success after a fixed sleep.
-    public struct PluginLoadResult {
+    public struct PluginLoadResult: Sendable {
         public let slotID: String
         public let channel: Int
         public let success: Bool
@@ -3487,7 +3489,7 @@ public final class AudioHost {
     /// `Unmanaged`, which only accepts class instances — the stdlib
     /// `Atomic<Bool>` is a value type — so the atomic lives inside a final
     /// class whose address is stable for the host's lifetime.
-    private final class LivenessLatch {
+    private final class LivenessLatch: Sendable {
         let flag = Atomic<Bool>(false)
     }
     /// Drain task for the current recording. Owns the ring→PlaybackState pump,

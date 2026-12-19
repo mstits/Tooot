@@ -353,7 +353,7 @@ open ToooT.app
 
 The repository includes a User Acceptance Testing (UAT) suite covering the audio engine, mastering chain (including linear-phase EQ activation + metronome trigger on the offline path), plugin hosting, mixer routing, MIDI 2.0 / MPE dispatch, automation evaluator (engine + plugin params + tempo + markers), modulation DAG (LFO writes), arrangement engine consumption (pattern + audio + MIDI clip dispatch), session-live cell consumption, take comp regions (bank cache → region-start trigger), masking analyzer (synthetic 500 Hz mask detection), DAW-Project XML round-trip, `CollabSession.ParamPacket` wire format, `RTVoiceScheduler` parallel dispatch, snapshot lifecycle (concurrent stress + leak verification), and a multi-second A/B comparison against `openmpt123` for tracker-format fidelity. Concurrent / serial render parity is asserted within a 1e-3 max-abs-diff bound (fp32 sum-order reordering).
 
-The CI gate (pass floor + zero failures) is defined in `.github/workflows/ci.yml` — that file is the source of truth for the assertion count, so it stays in sync with the suite. Environmental sections that can skip (opt-in openmpt A/B, VST3-SDK branch, AUv3 discovery on a cold cache, Metal-only GPU_DSP, system-plugin hosting) are reported as skipped, not silently dropped and never counted as passes.
+The runner must finish with zero failures and prints its own pass and skip counts. Environmental sections that can skip (opt-in openmpt A/B, VST3-SDK branch, AUv3 discovery on a cold cache, Metal-only GPU_DSP, system-plugin hosting) are reported as skipped, not silently dropped and never counted as passes.
 
 ```bash
 swift build

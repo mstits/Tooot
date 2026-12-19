@@ -301,7 +301,7 @@ public final class LinearPhaseEQ: ToooTBaseEffect {
         // 3. Complex multiply by the kernel spectrum (bin-for-bin, all N bins).
         var ksplit = DSPSplitComplex(realp: kernelRe, imagp: kernelIm)
         var tsplit = DSPSplitComplex(realp: tmpRe, imagp: tmpIm)
-        vDSP_zmul(&split, 1, &ksplit, 1, &tsplit, 1, vDSP_Length(N))
+        vDSP_zvmul(&split, 1, &ksplit, 1, &tsplit, 1, vDSP_Length(N), 1)
 
         // 4. Inverse FFT (unscaled → N × the circular convolution). vDSP FFTs
         //    transform in place, so copy the product into the work buffers first.
@@ -343,7 +343,7 @@ public final class LinearPhaseEQ: ToooTBaseEffect {
             // flag set for the next block. The snapshot copy lands in a
             // preallocated buffer: no allocation on the render thread.
             var dirty = false
-            self.paramLock.withLock { state in
+            self.paramLock.withLockUnchecked { state in
                 state.gainsDB.withUnsafeBufferPointer { src in
                     memcpy(self.gainSnapshotRT, src.baseAddress!,
                            Self.numBands * MemoryLayout<Float>.size)

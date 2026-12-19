@@ -26,7 +26,7 @@ enum MODFixture {
                       patterns: Int,
                       noteEveryRow: Bool,
                       breakCell: (row: Int, channel: Int, param: UInt8)? = nil) throws {
-        var data = Data(repeating: 0, count: 1084)
+        var data = Data(repeating: 0, count: 1084 + patterns * 64 * 4 * 4)
 
         // Instrument 1: 64-byte sample (32 words), finetune 0, volume 64,
         // full-length forward loop so triggered voices sustain.

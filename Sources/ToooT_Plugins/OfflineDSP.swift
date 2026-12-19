@@ -277,7 +277,7 @@ public enum OfflineDSP {
     public static func echo(bank: UnifiedSampleBank, offset: Int, length: Int,
                             delayMs: Float, sampleRate: Double, feedback: Float) {
         echo(bank: bank, offset: offset, length: length,
-             delaySamples: Int((delayMs / 1000.0) * sampleRate), feedback: feedback)
+             delaySamples: Int((Double(delayMs) / 1000.0) * sampleRate), feedback: feedback)
     }
 
     /// Echo with a pre-converted delay in samples. Kept for callers that

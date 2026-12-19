@@ -172,7 +172,7 @@ public struct TrackerWorkspace: View {
         case .plugins:     PluginRackView(state: state, host: host)
         case .midi:        MIDIControlView(state: state)
         case .neural:      NeuralIntelligenceView(state: state, timeline: timeline, host: host)
-        case .takes:       TakesTabView(state: state, bpm: state.bpm)
+        case .takes:       TakesTabView(state: state, bpm: state.bpm, timeline: timeline)
         case .help:        HelpView()
         }
     }
@@ -184,6 +184,7 @@ public struct TrackerWorkspace: View {
 struct TakesTabView: View {
     @Bindable var state: PlaybackState
     let bpm: Int
+    let timeline: Timeline?
     var body: some View {
         let ch = state.takeLanes.keys.sorted().first ?? 0
         VStack(spacing: 8) {

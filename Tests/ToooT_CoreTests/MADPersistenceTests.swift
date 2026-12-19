@@ -46,7 +46,7 @@ final class MADPersistenceTests: XCTestCase {
         let newBank = UnifiedSampleBank(capacity: 1024 * 1024 * 2)
         let result = try parser.parse(sampleBank: newBank)
         XCTAssertNotNil(result, "MAD parser should recognize its own format")
-        let (newSlab, newInsts) = result!
+        let (newSlab, newInsts, _) = result!
         
         // 4. Verify Patterns
         XCTAssertEqual(newSlab[0].type, .noteOn)

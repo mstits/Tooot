@@ -21,15 +21,15 @@ public struct TemplateManifest: Identifiable, Sendable {
     public let bpm:         Int
     public let ticksPerRow: Int
     public let numChannels: Int
-    /// Builder — populates a fresh TrackerEvent slab of size (kMaxChannels * 64 * 100).
-    /// Called on a background task; must not touch UI state.
-    public let builder: @Sendable (UnsafeMutablePointer<TrackerEvent>) -> Void
     /// Optional instrument builder — synthesizes each referenced instrument's
     /// sample into `bank` (regions must point at the offsets it wrote) and
     /// returns them keyed by instrument number (1-based, no gaps — MADWriter
     /// serializes 1…maxKey in order). `nil` / empty result falls back to the
     /// generic "Default" tone so no template can ship a silent instrument.
     public var instrumentBuilder: (@Sendable (UnifiedSampleBank) -> [Int: Instrument])? = nil
+    /// Builder — populates a fresh TrackerEvent slab of size (kMaxChannels * 64 * 100).
+    /// Called on a background task; must not touch UI state.
+    public let builder: @Sendable (UnsafeMutablePointer<TrackerEvent>) -> Void
 }
 
 public enum TemplateManager {

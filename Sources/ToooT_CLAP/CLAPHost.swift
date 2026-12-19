@@ -112,8 +112,9 @@ public final class CLAPPluginInstance: @unchecked Sendable {
     // deinit; the lock serializes open/release so a concurrent open of the
     // same path waits for the release's entry->deinit to complete first.
     private static let bundleLock = NSLock()
-    private static var openBundles: [String: OpaquePointer] = [:]
-    private static var bundleRefCounts: [String: Int] = [:]
+    // Both dictionaries are only touched while bundleLock is held.
+    nonisolated(unsafe) private static var openBundles: [String: OpaquePointer] = [:]
+    nonisolated(unsafe) private static var bundleRefCounts: [String: Int] = [:]
 
     /// Retains (or opens) the shared bundle handle for `path`. Must be
     /// balanced with `releaseBundle` exactly once per successful retain.

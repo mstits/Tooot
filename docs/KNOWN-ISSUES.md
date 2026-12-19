@@ -6,7 +6,7 @@ V4-4 … V30-1) were verified fixed in-tree — the engine mute/solo matrix, the
 tick-phase/limiter/meter resets, the MPE dispatch, the hosted-instrument MIDI
 handoff (engine feed, mask, dual-ring drain), the CLAP bundle refcounting, the
 plugin load-result plumbing, the per-window notification routing, the undo
-byte cap, the MAD v3 format work, the DSP fixes (limiter latency/release,
+byte cap, the MAD v4 format work, the DSP fixes (limiter latency/release,
 LUFS floor, reverb denormals + real parameters, EQ snapshot, rate-aware echo),
 and every docs/claims and UAT correction.
 

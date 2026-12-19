@@ -4,7 +4,7 @@ Honest assessment of what ToooT has today vs what the last 30 years of pro DAWs 
 
 The goal is parity with the best, not a toy. Every gap below is addressable; none of them are blocked on research. Things marked ✅ already work.
 
-The ✅ list and the numbered sections below are the status snapshot; engine/UI work that is real but deferred by design lives line-by-line in [KNOWN-ISSUES.md](KNOWN-ISSUES.md). The UAT pass count is owned by `.github/workflows/ci.yml` (the pass-floor arithmetic comment) — this document deliberately does not duplicate it.
+The ✅ list and the numbered sections below are the status snapshot; engine/UI work that is real but deferred by design lives line-by-line in [KNOWN-ISSUES.md](KNOWN-ISSUES.md). UATRunner prints the current pass count, so this document does not repeat it.
 
 ## Shipped
 
@@ -217,7 +217,7 @@ AppIntents shipped: `OpenToooTProjectIntent`, `OpenLastAutosaveIntent`, `NewTooo
 ## Testing / reliability
 
 ### 35. 24-hour 1024-channel stability test
-**Today:** UAT is a single-file `main.swift` of print-asserts (the pass floor is owned by `.github/workflows/ci.yml`).
+**Today:** UAT is a single-file `main.swift` of print-asserts.
 **Pro DAWs:** internal QA runs projects for hours. ToooT needs the same.
 **Fix:** Run a synthesized 1024-channel song for 24 hours; monitor memory / audio glitches / thread priority inversions. Part of Split 05 from `roadmap.md`.
 

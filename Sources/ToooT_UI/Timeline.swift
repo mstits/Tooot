@@ -49,7 +49,8 @@ public final class Timeline {
 
     private var lastAutosaveTime: TimeInterval = Date().timeIntervalSinceReferenceDate
     /// Registration token for the "SaveDocument" (⌘S) observer — removed in deinit.
-    private var saveObserverToken: (any NSObjectProtocol)?
+    /// Written once in init and read only in deinit, so no access can overlap.
+    nonisolated(unsafe) private var saveObserverToken: (any NSObjectProtocol)?
 
     public init(state: PlaybackState, engine: AudioEngine, renderNode: AudioRenderNode? = nil) {
         self.state      = state
@@ -71,9 +72,10 @@ public final class Timeline {
         saveObserverToken = NotificationCenter.default.addObserver(
             forName: NSNotification.Name("SaveDocument"), object: nil, queue: .main
         ) { [weak self] note in
+            let target = note.object as? UUID
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if let routed = note.object as? UUID {
+                if let routed = target {
                     guard routed == self.audioHost?.instanceID else { return }
                 }
                 self.saveDocument()
@@ -266,7 +268,7 @@ public final class Timeline {
                 // Report the real outcome — a silently-failed save is worse
                 // than no message (the user believes the file exists).
                 let reason = error.localizedDescription
-                Task { @MainActor in state.showStatus("Save FAILED: \(reason)") }
+                Task { @MainActor in self.state.showStatus("Save FAILED: \(reason)") }
                 return
             }
             // V25-3: documentURL/songTitle commit AFTER the write succeeded —
@@ -274,9 +276,9 @@ public final class Timeline {
             // failed ⌘S still re-targeted the document and a later save would
             // round-trip to the never-written URL.
             Task { @MainActor in
-                state.documentURL = url
-                state.songTitle = url.deletingPathExtension().lastPathComponent
-                state.showStatus("Saved \(url.lastPathComponent)")
+                self.state.documentURL = url
+                self.state.songTitle = url.deletingPathExtension().lastPathComponent
+                self.state.showStatus("Saved \(url.lastPathComponent)")
             }
         }
     }

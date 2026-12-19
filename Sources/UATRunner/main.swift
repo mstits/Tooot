@@ -44,7 +44,7 @@ func writeSyntheticMOD(to url: URL,
                        patterns: Int,
                        noteEveryRow: Bool,
                        breakCell: (row: Int, channel: Int, param: UInt8)? = nil) throws {
-    var data = Data(repeating: 0, count: 1084)
+    var data = Data(repeating: 0, count: 1084 + patterns * 64 * 4 * 4)
 
     // Instrument 1: 64-byte sample (32 words), finetune 0, volume 64,
     // full-length forward loop so triggered voices sustain.
@@ -3130,8 +3130,7 @@ autoreleasepool {
            "CLAP discovery is deterministic (first scan \(count), second \(clap.availablePlugins.count))")
     // If any plugins were found, basic metadata fields must be populated.
     // An empty system must report as a skip, never as three silently
-    // vanishing asserts — the CI gate excludes these from the floor, and the
-    // skip line keeps that exclusion visible in the log.
+    // vanishing asserts.
     if let first = clap.availablePlugins.first {
         assert(!first.pluginID.isEmpty,   "CLAP descriptor has non-empty id")
         assert(!first.name.isEmpty,       "CLAP descriptor has non-empty name")

@@ -1240,7 +1240,7 @@ public final class AudioRenderNode: Sendable {
         // Reset metering — integrated LUFS + running true-peak restart at each
         // play. Deferred (D-55): the flag is consumed by the NEXT render block,
         // which owns masterMeter and resets it between blocks.
-        meterResetPending.store(true, ordering: .release)
+        meterResetPending.store(true, ordering: .releasing)
     }
 
     /// Zeroes the offline tick phase so the next `renderOffline` /
