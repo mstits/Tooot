@@ -52,6 +52,7 @@ Project ToooT isn't just a traditional sequencer; it's a modern workstation desi
 - **Frequency-Masking Analyzer** — Tools ▸ Frequency-Masking Analyzer. `vDSP.FFT`, pair-wise spectral overlap detection, ranked `[MaskingSuggestion]` with confidence scoring, recommended dB cuts mapped to the linear-phase EQ band table.
 
 ### Open interchange
+- **MIDI file import**: ⌘O or drag a `.mid` file in. Keeps tempo, note lengths and sustain pedal, with one simple instrument per part
 - **DAW-Project export** — File ▸ Export DAW-Project. Bitwig-led MIT XML format. Tracks, pattern/audio/MIDI clips, fades, gains, MIDI notes (paired note-on/off → note-with-duration). Cubase / Studio One / Bitwig read it back.
 
 ### Collaboration foundation

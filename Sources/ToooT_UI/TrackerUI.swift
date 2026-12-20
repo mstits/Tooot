@@ -639,9 +639,23 @@ public struct TrackerAppView: View {
                     return
                 }
 
-                let parser = MADParser(sourceURL: url)
                 do {
-                    let doc = try parser.parseDocument(sampleBank: activeTimeline.audioEngine?.sampleBank)
+                    var midiStatus: String?
+                    let doc: MADDocument
+                    if ext == "mid" || ext == "midi" {
+                        guard let bank = activeTimeline.audioEngine?.sampleBank else {
+                            playbackState.showStatus("Load failed: audio engine not ready")
+                            return
+                        }
+                        let result = try MIDIFileImporter().load(from: url, sampleBank: bank)
+                        doc = result.document
+                        midiStatus = "Imported \(result.noteCount) notes from \(url.lastPathComponent)"
+                            + (result.droppedNotes > 0 ? " (\(result.droppedNotes) did not fit)" : "")
+                        self.playbackState.documentURL = nil
+                        self.playbackState.songTitle = url.deletingPathExtension().lastPathComponent
+                    } else {
+                        doc = try MADParser(sourceURL: url).parseDocument(sampleBank: activeTimeline.audioEngine?.sampleBank)
+                    }
                     let oldEvents = self.playbackState.sequencerData.events
                     // Clear undo history with the slab swap: the stacks hold
                     // the previous document's events, and undoing into the
@@ -693,7 +707,7 @@ public struct TrackerAppView: View {
                     // reading the old snapshot's slab can never be hit (see
                     // newDocument for the full protocol).
                     activeTimeline.renderNode?.queueRawDeallocationGraced(oldEvents)
-                    playbackState.showStatus("Loaded \(doc.instruments.count) instruments from \(url.lastPathComponent)")
+                    playbackState.showStatus(midiStatus ?? "Loaded \(doc.instruments.count) instruments from \(url.lastPathComponent)")
                 } catch MADParser.MADParseError.unrecognisedSignature {
                     playbackState.showStatus("Load failed: \(url.lastPathComponent) is not a recognised MAD or MOD file")
                 }
@@ -847,7 +861,8 @@ struct WelcomeOverlay: View {
                             UTType(filenameExtension: "mod")!,
                             UTType(filenameExtension: "xm")!,
                             UTType(filenameExtension: "it")!,
-                            UTType(filenameExtension: "s3m")!
+                            UTType(filenameExtension: "s3m")!,
+                            .midi
                         ]
                         if p.runModal() == .OK, let url = p.url {
                             // D-90: load into THIS window only — payload in
@@ -864,7 +879,7 @@ struct WelcomeOverlay: View {
                 // navigation moves without hunting through menus.
                 VStack(alignment: .leading, spacing: 6) {
                     quickTip(key: "⌘N",      text: "New project")
-                    quickTip(key: "⌘O",      text: "Open .mad / .mod / .xm")
+                    quickTip(key: "⌘O",      text: "Open .mad / .mod / .xm / .mid")
                     quickTip(key: "⌘K",      text: "Command palette — every action, fuzzy-find")
                     quickTip(key: "Space",   text: "Play / pause")
                     quickTip(key: "⌘.",      text: "Stop · MIDI panic")
@@ -874,7 +889,7 @@ struct WelcomeOverlay: View {
                 .background(Color.black.opacity(0.4))
                 .cornerRadius(10)
 
-                Text("Drag a `.mad` / `.mod` / `.xm` file anywhere in the workbench to load it.")
+                Text("Drag a `.mad` / `.mod` / `.xm` / `.mid` file anywhere in the workbench to load it.")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)

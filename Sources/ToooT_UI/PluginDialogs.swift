@@ -723,7 +723,7 @@ struct IODialog: View {
 
     private var subtitle: String {
         switch actionType {
-        case .importMIDI:        return "Parse note events from a Standard MIDI File (.mid) into the current pattern."
+        case .importMIDI:        return "Open a Standard MIDI File (.mid) as a new song."
         case .importClassicApp:  return "Load a .mad, .mod or .xm file as the current song."
         case .ioAIFF, .ioWave, .ioXI, .ioPAT, .ioMINs, .ioSys7:
             return "Loads the file into the currently selected instrument slot (\(state.selectedInstrument))."
@@ -742,20 +742,15 @@ struct IODialog: View {
 
     private func execute() {
         switch actionType {
-        case .importMIDI: chooseMIDI()
-        case .importClassicApp: chooseTrackerFile()
+        case .importMIDI: chooseSong(.midi)
+        case .importClassicApp: chooseSong(.item)
         case .ioAIFF, .ioWave, .ioXI, .ioPAT, .ioMINs, .ioSys7, .ioQuickTime: chooseAudioFile()
         default: state.activePluginDialog = nil
         }
     }
 
-    private func chooseMIDI() {
-        let panel = NSOpenPanel(); panel.allowedContentTypes = [.midi]; panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url { importMIDI(from: url); state.activePluginDialog = nil }
-    }
-
-    private func chooseTrackerFile() {
-        let panel = NSOpenPanel(); panel.allowedContentTypes = [.item]; panel.allowsMultipleSelection = false
+    private func chooseSong(_ type: UTType) {
+        let panel = NSOpenPanel(); panel.allowedContentTypes = [type]; panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
             state.activePluginDialog = nil
             // D-90: load into this dialog's window — payload in userInfo,
@@ -778,64 +773,5 @@ struct IODialog: View {
                 object: WindowDocumentRegistry.shared.keyWindowInstanceID(),
                 userInfo: ["url": url])
         }
-    }
-
-    private func importMIDI(from url: URL) {
-        guard let data = try? Data(contentsOf: url), data.count >= 14, String(bytes: data[0..<4], encoding: .ascii) == "MThd" else {
-            state.showStatus("Invalid MIDI file"); return
-        }
-        let ticksPerQN = max(1, Int(data[12]) << 8 | Int(data[13]))
-        // Slab-scope capture before mutating: imported notes can land in any
-        // of the 100 patterns (row < 64*100 below), so a single-pattern grid
-        // would leave notes behind on undo. A note-less file still pushes an
-        // entry — undoing it restores identical state.
-        state.snapshotForUndo(scope: .slab, label: "Import MIDI")
-        var offset = 14; var noteCounts = 0; var maxChannelUsed = 0
-        while offset + 8 <= data.count {
-            guard String(bytes: data[offset..<offset+4], encoding: .ascii) == "MTrk" else {
-                let skip = Int(data[offset+4]) << 24 | Int(data[offset+5]) << 16 | Int(data[offset+6]) << 8  | Int(data[offset+7]); offset += 8 + skip; continue
-            }
-            let chunkLen = Int(data[offset+4]) << 24 | Int(data[offset+5]) << 16 | Int(data[offset+6]) << 8  | Int(data[offset+7]); offset += 8
-            let trackEnd = min(offset + chunkLen, data.count); var tick = 0; var runningStatus: UInt8 = 0
-            while offset < trackEnd {
-                var delta = 0; while offset < trackEnd { let b = Int(data[offset]); offset += 1; delta = (delta << 7) | (b & 0x7F); if b & 0x80 == 0 { break } }
-                tick += delta; guard offset < trackEnd else { break }
-                var statusByte = data[offset]; if statusByte & 0x80 != 0 { runningStatus = statusByte; offset += 1 } else { statusByte = runningStatus }
-                let cmd = statusByte & 0xF0
-                switch cmd {
-                case 0x90 where offset + 1 < trackEnd:
-                    let note = data[offset]; let vel = data[offset+1]; offset += 2
-                    if vel > 0 {
-                        let row = tick / max(1, ticksPerQN / 4)
-                        if row < 64 * 100 {
-                            var foundChannel = -1
-                            for ch in 0..<kMaxChannels {
-                                let idx = ((row / 64) * 64 + (row % 64)) * kMaxChannels + ch
-                                if state.sequencerData.events[idx].type == .empty {
-                                    foundChannel = ch; break
-                                }
-                            }
-                            if foundChannel != -1 {
-                                let idx = ((row / 64) * 64 + (row % 64)) * kMaxChannels + foundChannel
-                                let freq = 440.0 * pow(2.0, (Float(note) - 69.0) / 12.0)
-                                state.sequencerData.events[idx] = TrackerEvent(type: .noteOn, channel: UInt8(clamping: foundChannel), instrument: 1, value1: freq, value2: Float(vel) / 127.0, effectCommand: 0, effectParam: 0)
-                                noteCounts += 1; maxChannelUsed = max(maxChannelUsed, foundChannel + 1)
-                            }
-                        }
-                    }
-                case 0x80 where offset + 1 < trackEnd, 0xA0 where offset + 1 < trackEnd, 0xB0 where offset + 1 < trackEnd, 0xE0 where offset + 1 < trackEnd: offset += 2
-                case 0xC0 where offset < trackEnd, 0xD0 where offset < trackEnd: offset += 1
-                case 0xFF where offset < trackEnd:
-                    offset += 1; var metaLen = 0
-                    while offset < trackEnd { let b = Int(data[offset]); offset += 1; metaLen = (metaLen << 7) | (b & 0x7F); if b & 0x80 == 0 { break } }
-                    offset += metaLen
-                case 0xF0, 0xF7: while offset < trackEnd && data[offset] != 0xF7 { offset += 1 }; if offset < trackEnd { offset += 1 }
-                default: break
-                }
-            }
-            offset = trackEnd
-        }
-        state.textureInvalidationTrigger += 1; timeline?.publishSnapshot()
-        state.showStatus("MIDI imported — \(noteCounts) notes across \(maxChannelUsed) channels")
     }
 }

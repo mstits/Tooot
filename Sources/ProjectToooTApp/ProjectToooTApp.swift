@@ -264,6 +264,7 @@ struct ProjectToooTApp: App {
             UTType(filenameExtension: "xm")   ?? .data,
             UTType(filenameExtension: "it")   ?? .data,
             UTType(filenameExtension: "s3m")  ?? .data,
+            .midi,
         ]
         if panel.runModal() == .OK, let url = panel.url {
             // D-90: the file goes to the active window only — the URL rides

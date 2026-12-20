@@ -7,6 +7,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **MIDI files open as songs**: use ⌘O, drag and drop, the browser or
+  I/O Plugs ▸ Import MIDI. The whole song plays at the file's tempo with its
+  note lengths and sustain pedal. Each part gets its own simple instrument, and
+  drums get drum sounds. Tempo changes keep their real-time length at one song
+  tempo. Import used to add notes to the open song, loop the first pattern and
+  play every part on instrument 1.
 - **Offline/realtime render-parity harness** — `ToooT_Core/RenderParity.swift`
   builds a deterministic project (looping saw bank, per-channel instruments,
   retrigger grid) and drives it through all three render paths — the

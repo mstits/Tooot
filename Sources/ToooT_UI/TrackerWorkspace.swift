@@ -69,7 +69,7 @@ public struct TrackerWorkspace: View {
                 guard let url = url else { return }
                 let ext = url.pathExtension.lowercased()
                 DispatchQueue.main.async {
-                    if ["mod", "mad", "xm", "it", "s3m"].contains(ext) {
+                    if ["mod", "mad", "xm", "it", "s3m", "mid", "midi"].contains(ext) {
                         NotificationCenter.default.post(name: NSNotification.Name("LoadModFileURL"), object: target, userInfo: ["url": url])
                     } else if ["wav", "aiff", "aif", "mp3", "flac"].contains(ext) {
                         NotificationCenter.default.post(name: NSNotification.Name("LoadInstrumentFile"), object: target, userInfo: ["url": url])
@@ -97,7 +97,8 @@ public struct TrackerWorkspace: View {
                         UTType(filenameExtension: "madg")!,
                         UTType(filenameExtension: "xm")!,
                         UTType(filenameExtension: "it")!,
-                        UTType(filenameExtension: "s3m")!
+                        UTType(filenameExtension: "s3m")!,
+                        .midi
                     ]
                     p.title = "Open Tracker File"
                     // D-90: load into THIS window only (payload in userInfo).
@@ -342,7 +343,7 @@ public struct DashboardView: View {
                 }
                 HStack(spacing: 20) {
                     WelcomeButton(label: "NEW PROJECT", systemImage: "plus.square.fill", color: .blue) { NotificationCenter.default.post(name: NSNotification.Name("NewTrackerDocument"), object: nil) }
-                    WelcomeButton(label: "LOAD MOD/MAD/XM", systemImage: "folder.fill", color: .green) { 
+                    WelcomeButton(label: "LOAD MOD/MAD/XM/MIDI", systemImage: "folder.fill", color: .green) { 
                         let p = NSOpenPanel()
                         p.allowedContentTypes = [
                             UTType(filenameExtension: "mod")!,
@@ -351,7 +352,8 @@ public struct DashboardView: View {
                             UTType(filenameExtension: "madg")!,
                             UTType(filenameExtension: "xm")!,
                             UTType(filenameExtension: "it")!,
-                            UTType(filenameExtension: "s3m")!
+                            UTType(filenameExtension: "s3m")!,
+                            .midi
                         ]
                         p.title = "Open Tracker File";
                         // D-90: load into THIS window only (payload in userInfo).
@@ -1613,7 +1615,7 @@ struct SampleBrowserView: View {
                                 state.browserPath = url
                             } else {
                                 let ext = url.pathExtension.lowercased()
-                                if ["mod", "mad", "xm", "it"].contains(ext) {
+                                if ["mod", "mad", "xm", "it", "s3m", "mid", "midi"].contains(ext) {
                                     NotificationCenter.default.post(name: NSNotification.Name("LoadModFileURL"), object: host?.instanceID, userInfo: ["url": url])
                                 } else {
                                     NotificationCenter.default.post(name: NSNotification.Name("LoadInstrumentFile"), object: host?.instanceID, userInfo: ["url": url])
@@ -1641,7 +1643,7 @@ struct SampleBrowserView: View {
         }.filter { url in
             if url.hasDirectoryPath { return true }
             let ext = url.pathExtension.lowercased()
-            return ["wav", "aif", "aiff", "mp3", "flac", "mod", "mad", "xm", "it", "s3m"].contains(ext)
+            return ["wav", "aif", "aiff", "mp3", "flac", "mod", "mad", "xm", "it", "s3m", "mid", "midi"].contains(ext)
         }
     }
 }
