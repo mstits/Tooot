@@ -8,6 +8,21 @@ Open ToooT. Choose **File ▸ New Project from Template…** and pick **Drum Sta
 
 If you want to start from absolutely nothing, pick **Blank Project**. The rest of this tutorial assumes Drum Starter.
 
+### Open a MIDI file
+
+If you already have a song, save any edits in the current project first.
+Press **⌘O** and select a `.mid` or `.midi` file, or use **I/O Plugs ▸ Import MIDI File**.
+The file opens as a whole song and replaces the current patterns. Press **Space**
+to listen. Press **⌘S** to keep your edits in a new `.mad` project.
+
+ToooT assigns simple sounds to each part and uses one-shot samples for drums.
+It fits notes to tracker rows and adjusts their placement to preserve elapsed
+time across tempo changes. The transport displays one tempo for the song.
+
+Check the import message for the number of notes placed. If it says some
+“did not fit”, the song exceeded 100 patterns or ran out of channels for
+overlapping notes and parts. Try importing a shorter section or fewer parts.
+
 ## 2. The kit is already there
 
 The Drum Starter template synthesizes its own kit when it loads — **Kick** (instrument 1), **Hi-Hat** (instrument 2), **Snare** (instrument 3) — written straight into the UnifiedSampleBank. No sample files, no downloads. You can see the three instruments listed (and select them) in the sidebar's instrument inspector.

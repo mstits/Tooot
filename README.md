@@ -52,7 +52,7 @@ Project ToooT isn't just a traditional sequencer; it's a modern workstation desi
 - **Frequency-Masking Analyzer** — Tools ▸ Frequency-Masking Analyzer. `vDSP.FFT`, pair-wise spectral overlap detection, ranked `[MaskingSuggestion]` with confidence scoring, recommended dB cuts mapped to the linear-phase EQ band table.
 
 ### Open interchange
-- **MIDI file import**: ⌘O or drag a `.mid` file in. Keeps tempo, note lengths and sustain pedal, with one simple instrument per part
+- **[MIDI file import](docs/TUTORIAL.md#open-a-midi-file)** — Open a `.mid` or `.midi` file as a song with separate parts, sustain and drum sounds. Check the import status for notes that did not fit.
 - **DAW-Project export** — File ▸ Export DAW-Project. Bitwig-led MIT XML format. Tracks, pattern/audio/MIDI clips, fades, gains, MIDI notes (paired note-on/off → note-with-duration). Cubase / Studio One / Bitwig read it back.
 
 ### Collaboration foundation
@@ -358,8 +358,11 @@ The runner must finish with zero failures and prints its own pass and skip count
 
 ```bash
 swift build
+swift test
 "$(swift build --show-bin-path)"/UATRunner
 ```
+
+For MIDI changes, run `swift test --filter MIDIFileImportTests` to check timing, channel allocation, pattern limits and save/reload. Run `swift test --filter HostedMIDIReceiveTests` to exercise the live input callback on a background thread.
 
 A separate fuzz runner feeds random bytes at the parsers (`MADParser`, MIDI UMP, `FormatTranspiler`) and a stress runner exercises the engine under sustained load:
 

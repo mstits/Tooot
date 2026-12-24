@@ -124,6 +124,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   copyright headers were replaced with the project's real MIT notice.
 
 ### Fixed
+- **Live MIDI input** — The hosted-instrument callback now runs safely on
+  CoreMIDI’s thread. A regression test sends input from a background thread
+  to catch the crash that occurred on the first message during development.
 - **Metronome missing from the concurrent offline render (D-10).**
   `renderOfflineConcurrent` — the path `AudioHost.exportAudio` drives for
   every plain bounce — had no metronome summing stage, while `renderOffline`

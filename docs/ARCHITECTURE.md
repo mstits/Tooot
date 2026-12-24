@@ -143,6 +143,23 @@ sequenceDiagram
 - `RenderResources` owns all render-thread scratch buffers (per-channel delay, voices, mixing sums, envelope scratch, per-thread voice scratch pool for the concurrent offline render). Allocated once, lives for the life of `AudioEngine`.
 - `EngineSharedState` is a plain C struct of `Int32` / `Float`. The only cross-thread state. All writes from UI must go through `Atomic<T>` wrappers in the `Synchronization` framework.
 
+## MIDI file import
+
+`TrackerUI` sends `.mid` and `.midi` files to `ToooT_IO/MIDIFileImporter.swift`.
+The importer fills the active sample bank and returns a `MADDocument` with
+patterns and an order list. The caller owns the event buffer. The UI clears
+the document URL so the first save prompts for a project destination.
+
+- `BeatClock` maps ticks to elapsed time at a single song tempo. `Grid.best`
+  starts at four rows per beat and considers eight or twelve if they improve
+  note placement and the song still fits in 100 patterns of 64 rows.
+- Each part reserves consecutive tracker channels. Overlapping notes use
+  separate channels. A new note at the previous note’s end replaces the
+  explicit note-off on that row.
+- `Result.noteCount` counts placed notes. `Result.droppedNotes` counts starts
+  outside the grid or without a free channel. The UI reports both on import
+  when notes were dropped.
+
 ## MIDI routing
 
 ```mermaid
@@ -184,6 +201,13 @@ welcome-screen buttons, the palette's restore-autosave) post with their own
 window's instanceID directly.
 
 ## Hosted-instrument MIDI handoff (D-35)
+
+CoreMIDI invokes the hosted-instrument input callback on its own thread.
+`AudioHost.hostedMIDIReceiveBlock(ring:)` builds the callback in a
+`nonisolated` context so it can enqueue events without inheriting the host’s
+main-actor isolation. Moving the closure inline into the installer can trigger
+a Swift runtime trap on first input. `HostedMIDIReceiveTests` exercises this
+callback off the main thread.
 
 An AUv3 instrument slot replaces the engine's internal voice for its
 channel end to end:
