@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Documentation
+- Updated the workspace tutorial, in-app Help and architecture diagrams for MIDI import, Arrangement and Session Grid, hosted MIDI routing and MAD v4.
+- Documented differences between live playback and offline export, the `export master TARGET` shell syntax, plugin bypass states and [verification steps](docs/VERIFICATION.md).
+
 ### Added
 - **MIDI files open as songs**: use ⌘O, drag and drop, the browser or
   I/O Plugs ▸ Import MIDI. The whole song plays at the file's tempo with its
@@ -113,15 +117,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ownership, prompt teardown, post-stop fallback).
 
 ### Changed
-- **Documentation honesty pass.** `.it` / `.s3m` import now refuses with
-  a clear not-supported status instead of parsing garbage through the MOD
-  reader (only `.xm` has a real pattern parser in `FormatTranspiler`), and
-  README / Help / roadmap claims were reconciled against the code:
-  format lists, plugin-delay compensation, per-channel insert status,
-  arrangement/session UI reachability, and the starter-kit catalog.
-  Deferred engine/UI work is now tracked line-by-line in
-  `docs/KNOWN-ISSUES.md`. All fabricated `Apple Core Audio` source-file
-  copyright headers were replaced with the project's real MIT notice.
+- **Tracker import** now reports unsupported IT and S3M songs before they reach the MOD reader. XM uses its own pattern parser.
+- **Workspace and hosting** include Arrangement and Session Grid toolbar toggles, per-device hosted MIDI lists, bus delay compensation and DSP Rack bypass reasons. The [plugin guide](docs/PLUGINS.md) distinguishes live and offline processing.
+- **Project saves** use MAD v4 for natural sample rates, retain split channel and order counts, and merge live plugin captures with editor data. See [round-trip limits](docs/MAD_FORMAT.md#round-trip-limits).
 
 ### Fixed
 - **Live MIDI input** — The hosted-instrument callback now runs safely on

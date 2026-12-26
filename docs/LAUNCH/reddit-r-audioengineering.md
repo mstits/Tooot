@@ -1,34 +1,11 @@
-# r/audioengineering launch post
+# r/audioengineering draft
 
-**Title:** [Free/Open-Source] ToooT — A new macOS DAW focused on audio-engine correctness and mastering-grade metering (LUFS, true-peak, phase correlation)
+**ToooT, an open-source macOS tracker with LUFS metering and a render comparison suite**
 
----
+I’m working on [ToooT](https://github.com/mstits/Tooot), a Swift 6 tracker with a piano roll, sends, a session grid and offline WAV export. I’d like feedback from people who compare the mix they monitor against the files they deliver.
 
-Hey r/audioengineering,
+The engine measures loudness, true peak and stereo correlation. File ▸ Export Master WAV writes a raw mix. The shell command `export master spotify` adds a −14 LUFS goal, a −1 dBTP ceiling and dither. The peak limit can keep the result below the loudness goal.
 
-I've been writing a free, open-source DAW for macOS called **ToooT**. The short pitch: it combines the tracker/pattern workflow with a modern DAW (arrangement view, session view, piano roll) and ships mastering-grade metering + export out of the box.
+There are important differences between the two paths. Live playback includes hosted instruments and bus effects. The offline engine omits those processors, uses its own mute and solo masks and follows the click switch. I’ve documented the [routing](../PLUGINS.md#live-and-offline-routing) and the [engine comparison tests](../VERIFICATION.md).
 
-**What's interesting for engineers:**
-
-- **ITU-R BS.1770-4 LUFS** on the master bus — momentary / short-term / integrated (gated) — updated every audio buffer. No need for Youlean or Loudness Meter.
-- **True-peak detection** with 4× linear-interp oversampling. Built-in true-peak limiter plug-in with ISP look-ahead.
-- **LUFS-normalized export** to Spotify (-14), Apple Music (-16), EBU R128 (-23), YouTube (-14), Amazon (-14). Respects the -1 dBTP ceiling. Returns a report with measured LUFS + applied gain.
-- **TPDF dither** on export when reducing from Float32 → 16/24-bit.
-- **Phase correlation meter** (Pearson r over 400 ms).
-- **Multiband compressor** (3-band Linkwitz-Riley crossover) + **linear-phase FFT EQ** (4096-point vDSP) bundled.
-- **Variable sample rate**: 44.1 / 48 / 88.2 / 96 / 192 kHz, end-to-end.
-- **Zero-allocation render thread**. All buffers pre-allocated. Lock-free snapshot swap between UI and audio.
-
-**Plugin support:** AUv3 (native), CLAP (BSD-licensed, growing ecosystem: u-he / FabFilter / Arturia / Surge XT), VST3 (scaffolded against Steinberg's free developer license — no JUCE dependency).
-
-**Pattern-based sequencing** plus **piano roll** plus **linear arrangement** plus **session-view clip launch**. You don't have to pick one paradigm — they share the same underlying clip model.
-
-**Project export** includes per-channel stems + master bounce + mastered-export (with the LUFS normalize chain above).
-
-MIT-licensed, MacOS-native (15+, per Package.swift), Apple Silicon. Source at https://github.com/mstits/Tooot.
-
-Happy to answer questions about the DSP internals — the K-weighting filter derivation was fun to get right.
-
----
-
-*Edit: for the tracker-curious, the engine supports MOD/XM/IT loading + `.mad` native format with lossless round-trip including plugin state. You can drop any old tracker module in and it plays.*
+If you try it, I’d especially appreciate a report with the sample rate, which inserts were active, and whether you heard the difference on internal sounds or hosted instruments.

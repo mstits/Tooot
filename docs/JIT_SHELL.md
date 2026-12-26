@@ -1,12 +1,12 @@
 # ToooTShell JIT Reference
 
-A floating console for code-driven composition. Open it with the **JIT SHELL** toolbar button. Commands mutate the current `PlaybackState` and reach the engine through `Timeline.publishSnapshot()` — changes take effect on the next audio buffer.
+Open **JIT SHELL** in the toolbar. Return runs one entry. Use **SCRIPT BATCH ▸ RUN SCRIPT** for multiple lines. `help` prints a short reference. The full dispatcher is [executeLine](../Sources/ToooT_UI/JITConsoleView.swift).
 
-This document matches the parser in `Sources/ToooT_UI/JITConsoleView.swift` (function `executeLine`). Type `help` in the shell for the same reference.
+Pattern writes use the selected instrument and current pattern. Rows are **0–63**. The pattern helper accepts **channels 1–255** and sends use **buses 1–4**. For example, `note 0 2 60` writes the first row on channel 2. Values up to 127 are MIDI note numbers in `note` and `fill`, larger values are frequencies in Hz.
 
 ## Command syntax
 
-`command arg1 arg2 …` — space-separated. Channel / row / instrument arguments are 1-indexed where noted.
+`command arg1 arg2 …` — space-separated. Put one command on each line.
 
 Top-level commands are separated by newlines, **not** by `;`. The `;` separator is only meaningful *inside a macro definition* (the stored body turns each `;` into a newline):
 
@@ -25,7 +25,7 @@ Then `build` runs `copy 1 2` and `fade 2 out`. There is no `tpr` command — tic
 | `macro NAME = cmd1; cmd2` | Define a macro; invoke it by name. |
 | `print …` | Echo text to the console. |
 | `status` | Print BPM, voices, master volume, peak. |
-| `undo` / `redo` | Step the 50-level undo stack. |
+| `undo` / `redo` | Step through captured edits. The history has a 50-entry ceiling and a byte budget. |
 
 ## Core commands
 
@@ -66,7 +66,7 @@ Then `build` runs `copy 1 2` and `fade 2 out`. There is no `tpr` command — tic
 | `autosave` | Write an autosave snapshot now. |
 | `freeze CH` | Render channel `CH` to a sample and replace its events with a trigger. |
 | `stems` | Export one WAV per active channel. |
-| `export [TARGET]` | WAV export to your Music folder. Optional target `spotify\|apple\|youtube\|ebu\|amazon` runs the mastering chain (LUFS normalize + TPDF dither). |
+| `export` / `export master TARGET` | WAV export to your Music folder. After `master`, the target `spotify\|apple\|youtube\|ebu\|amazon` runs the mastering chain (LUFS normalize + TPDF dither). |
 | `stretch INST FACTOR` | SOLA time-stretch on the instrument's first region. |
 | `pitch INST SEMIS` (alias `pitchshift`) | Pitch-shift the instrument's first region. |
 | `template SLUG` | Load a built-in starter template: `blank`, `drum-starter`, `ambient-pad`, `techno-basic`. |
@@ -104,10 +104,26 @@ Run with:
 build
 ```
 
-Macros persist for the session. Future work: `macro save NAME` to persist to disk.
+Macros and variables live in the interpreter. **RESET ALL** clears both. Keep a copy of important batches outside the console.
+
+## Export examples
+
+```text
+export
+export master spotify
+```
+
+Run one command at a time. Both use `Music/<SongTitle>.wav` under your home directory and may reuse the same filename. The parser reads the target from the second argument. **`export spotify` produces a raw bounce.** Check the file on disk after export. See [routing differences](PLUGINS.md#live-and-offline-routing).
+
+| Target | Integrated LUFS goal | True peak ceiling (dBTP) |
+|---|---:|---:|
+| `spotify`, `youtube` | −14 | −1 |
+| `apple` | −16 | −1 |
+| `ebu` | −23 | −1 |
+| `amazon` | −14 | −2 |
+
+Peak headroom can limit how close the result gets to the loudness goal.
 
 ## Implementation
 
-Lives in `Sources/ToooT_UI/JITConsoleView.swift`. Commands parse and execute directly against `PlaybackState` on the main actor. All mutations call `Timeline.publishSnapshot()` so the engine sees new events on the next buffer with no audio-thread churn. The console has no command-history navigation or tab completion — each entry runs on Return, and the SCRIPT BATCH pane runs a multi-line script on RUN SCRIPT.
-
-Covered by UAT suite 25 (Advanced ToooTShell JIT Macros).
+The interpreter runs on the main actor. Pattern edits call `refresh()` to invalidate the display and publish a snapshot. Transport commands post notifications scoped to the document host. Exports run asynchronously. JavaScript files use [ScriptHost](../Sources/ToooT_UI/Scripting.swift), which exposes `state` and `console.log`. UAT §25 covers shell macros.

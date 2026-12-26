@@ -1,21 +1,23 @@
-# Known Issues — post-fix residuals only
+# Known limitations and resolved issues
 
-Every entry below survived a line-by-line re-read of the cited code after the
-full 88-item triage wave landed: all originally listed defects (D-35 … D-101,
-V4-4 … V30-1) were verified fixed in-tree — the engine mute/solo matrix, the
-tick-phase/limiter/meter resets, the MPE dispatch, the hosted-instrument MIDI
-handoff (engine feed, mask, dual-ring drain), the CLAP bundle refcounting, the
-plugin load-result plumbing, the per-window notification routing, the undo
-byte cap, the MAD v4 format work, the DSP fixes (limiter latency/release,
-LUFS floor, reverb denormals + real parameters, EQ snapshot, rate-aware echo),
-and every docs/claims and UAT correction.
+## Current limitations
 
-**Zero known residuals remain.** The last open item — the payload-carrying
-sub-case of D-90 — is closed; so is the final note below it, the dead
-Neural AI menu posts, which now route to real machinery. The history below
-records what each was and how it was fixed.
+| Symptom | Explanation and next check |
+|---|---|
+| WAV differs from live playback | The full mix ignores live mute and solo, copies the click switch and skips hosted instruments and inserts. Compare [live and offline routing](PLUGINS.md#live-and-offline-routing). |
+| An effect has an editor but no sound | Channel inserts are bypassed. Read the DSP Rack activation reason. A CLAP processor acts on the running master. |
+| Saved clips appear in the editor but playback or XML differs | Arrangement view saves layout data separately from `PlaybackState.arrangement`. The DAW-Project exporter uses an empty arrangement if that property is absent. Verify the exported tracks. |
+| Imported notes are missing | The importer reports starts beyond 100 patterns or with no free channel. See [MIDI import](TUTORIAL.md#open-a-midi-file). |
+| The shell ignores a pattern write | Rows are 0–63. The shell pattern helper accepts channels 1–255 even though MAD v4 stores up to 256. |
+| Masking analysis finds no channels | The Tools action passes an empty list. Exporting stems does not connect those files to the analyzer. |
+| A model tool reports missing resources | See [model names and formats](FEATURE_ROADMAP.md#tools-with-prerequisites). Normal MIDI import and channel stem export require no weights. |
+| Metadata for a 256-channel file is wrong | `MADMetadataReader` reads only byte 293. [The thumbnail reader](MAD_QUICKLOOK_SPOTLIGHT.md) also accounts for byte 291. |
 
-## Cross-window routing
+See [verification](VERIFICATION.md) for probes that may skip. The sections below separate resolved routing bugs from remaining edge cases.
+
+## Resolved issues
+
+### Cross-window routing
 
 - **D-90 (closed) — app-menu commands are no longer broadcast to every open
   document window.** Each document window now registers itself in
@@ -71,12 +73,7 @@ records what each was and how it was fixed.
   No fake AI was added; the items invoke the deterministic (or, for the
   transformer, genuinely neural) machinery the app already ships.
 
-## Post-closeout verification notes (known limitations, not defects)
-
-These surfaced during the final cross-package seam audit and the verification
-rounds that followed. Each is a deliberate convention or a bounded,
-disclosed limitation rather than a broken promise; they are recorded here so
-the next reader does not re-discover them as surprises.
+## Export, note tracking and undo edge cases
 
 - **Full-mix export ignores the live mute/solo matrix — by design.**
   `exportAudio` builds its offline `EngineSharedState` with empty masks

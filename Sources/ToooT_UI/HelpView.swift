@@ -245,11 +245,11 @@ extension HelpSection {
             .bullets([
                 "Press **⌘N** for a new project, or **⌘O** to open an existing `.mad`, `.mod`, `.xm`, or `.mid`.",
                 "**Space** plays/pauses; **⌘.** stops and panics every voice.",
-                "Click any tab in the toolbar to switch surfaces — Sequencer, Mastering, DSP Rack, Spatial 3D, etc.",
-                "**⌘K** opens the command palette — every action in the app, fuzzy-find by name."
+                "Click the active Arrangement or Session Grid toggle again to return to the workspace tabs.",
+                "**⌘K** opens the command palette — search commands by name."
             ]),
             .heading("Engine model in one sentence"),
-            .paragraph("The audio render thread reads an immutable `SongSnapshot` swapped atomically by the UI; everything the UI does goes through `Timeline.publishSnapshot()` so there is **never** a lock or allocation on the audio path."),
+            .paragraph("Timeline publishes song, automation and modulation snapshots. The audio engine reads them at buffer boundaries and uses shared fields for transport and meters."),
         ]
     )
 
@@ -295,20 +295,20 @@ extension HelpSection {
         body: [
             .heading("Project files"),
             .bullets([
-                "`.mad` — ToooT-native format (MADK / MADG / Tooo signatures). Round-trips losslessly.",
+                "`.mad` — native version 4 project. Samples use 16-bit PCM and each instrument stores its first region.",
                 "`.mod` / `.xm` — classic tracker formats. Read-only for now; export back to `.mad` to round-trip.",
-                "`.mid`: MIDI files open as a new song with one simple instrument per part. Save as `.mad` to keep your changes.",
+                "`.mid` / `.midi` — opens a whole song. Check the status for notes that did not fit. Save edits as `.mad`.",
                 "`.it` / `.s3m` — **not supported yet**. Import refuses them with a clear status instead of parsing garbage.",
             ]),
             .heading("Audio import / export"),
             .bullets([
                 "**Import** (sample bank): WAV, AIFF, MP3, AAC, ALAC — anything `AVAudioFile` reads at 44.1 kHz / 48 kHz.",
-                "**Export** (mixdown): WAV via File ▸ Export Master WAV. With dither + loudness normalization to Spotify / Apple / YouTube / EBU R128 targets.",
+                "**File ▸ Export Master WAV** writes a raw offline mix. Use `export master spotify` in JIT SHELL for a loudness target and dither.",
                 "**Stems**: File ▸ Export Stems renders each tracker channel to its own WAV in a folder you pick.",
             ]),
             .heading("Open interchange"),
             .bullets([
-                "**DAW-Project** (Bitwig-led, MIT) — File ▸ Export DAW-Project writes `project.xml` + `metadata.xml`. Cubase / Studio One / Bitwig can read this back.",
+                "**File ▸ Export DAW-Project** writes `project.xml` and `metadata.xml` for the active arrangement.",
                 "MIDI 2.0 UMP for I/O — per-note pitch bend, pressure, timbre on supported controllers.",
             ]),
         ]
@@ -328,7 +328,7 @@ extension HelpSection {
                 "**`.midi`** — carries an embedded `[ClipMIDIEvent]` list. Note-on/off events dispatch through the same voice trigger machinery.",
             ]),
             .heading("Editing"),
-            .paragraph("The render path consults `Arrangement.activePatternRow / audioClipsStarting / midiEvents` per row tick — no clip = falls back to the order-list. Note: the timeline editing surface (drag to move, drag the right edge to resize) is not yet wired into the workbench — today arrangements enter through the Tools ▸ Generate MIDI clip path. See `docs/KNOWN-ISSUES.md`."),
+            .paragraph("Choose **Arrangement** on the toolbar. **Add Clip** appends a four-beat pattern 0 clip to the first track. Drag horizontally to move it. Click **Save to .mad**, then **⌘S**. The editor saves layout data separately from the active arrangement used for playback and XML export."),
         ]
     )
 
@@ -345,7 +345,7 @@ extension HelpSection {
             .heading("Priority chain"),
             .paragraph("When the playhead is in a row the engine resolves dispatch in this order: **session live cell** → **arrangement clip override** → **order-list pattern**. Same rule as Ableton."),
             .heading("Status"),
-            .paragraph("The engine side ships (live cells, quantized launch, the priority chain above). The clip-launch grid itself is not yet wired into the workbench tabs — there is no cell to click today. See `docs/KNOWN-ISSUES.md`."),
+            .paragraph("Choose **Session Grid** on the toolbar. Use **Save**, then **⌘S** to keep the layout. **Stop All** ends live launches. Click the toolbar toggle again to return to the tabs."),
         ]
     )
 
@@ -375,17 +375,17 @@ extension HelpSection {
         icon: "slider.vertical.3",
         body: [
             .heading("Order"),
-            .paragraph("The master chain runs **post-mix, pre-export** in this fixed order:"),
+            .paragraph("The live host processes the mixed signal in this order when the corresponding stages are enabled."),
             .bullets([
-                "**Linear-phase EQ** — 10 log-spaced bands (31 Hz – 16 kHz). Toggle and adjust per band from the Mastering tab.",
+                "**Linear-phase EQ**",
                 "**Stereo Wide** — single-knob widener.",
-                "**Reverb** — convolution-based, room → hall.",
-                "**Safety limiter** — true-peak ceiling, look-ahead 64 samples.",
+                "**Pro Reverb**",
+                "**Safety limiter** after the effects",
             ]),
             .heading("Metering"),
             .paragraph("ITU-R BS.1770-4 LUFS (momentary / short-term / integrated) + 4× true-peak + L/R phase correlation. Visible on the Mastering tab; also written into `EngineSharedState` so any UI can read it without sampling the audio thread."),
             .heading("Loudness-normalized export"),
-            .paragraph("File ▸ Export Master WAV with options: target = Spotify / Apple Music / YouTube / EBU R128 / Amazon. Two-pass measure-then-apply, true-peak ceiling capped, residual overs soft-clipped via tanh."),
+            .paragraph("File ▸ Export Master WAV writes the raw mix. In JIT SHELL, use `export master spotify` for a −14 LUFS target with a −1 dBTP ceiling. The ceiling can limit gain. Full mixes ignore live mute and solo, follow the click switch and omit hosted instruments and effects."),
         ]
     )
 
@@ -406,7 +406,7 @@ extension HelpSection {
             .heading("Editing"),
             .paragraph("Click in the canvas to insert a point; drag to move; click a point to select. Inspector below shows TIME / VALUE / INDEX + curve picker (Linear / S-Curve) + Delete."),
             .heading("RT path"),
-            .paragraph("`AutomationSnapshot` is published atomically. The render evaluator runs every row tick before voices trigger, so automation values are correct from the first sample of each row."),
+            .paragraph("`AutomationSnapshot` is published atomically. Native automation runs at row boundaries. Hosted plugin parameters update at the UI polling rate of about 30 Hz."),
         ]
     )
 
@@ -437,11 +437,11 @@ extension HelpSection {
         icon: "fx",
         body: [
             .heading("Loading"),
-            .paragraph("AUv3 plugins discover automatically via `AVAudioUnitComponentManager`. Cold scan can take 1–3 s; ToooT defers it to a detached `Task` so cold launch isn't blocked. Once discovery completes, the plugin browser surfaces every installed v3 unit."),
+            .paragraph("ToooT uses `AVAudioUnitComponentManager` to find effects and instruments. Allow time for discovery when the plugin cache is cold."),
             .heading("Native UI"),
             .paragraph("Each loaded plugin's native UI is reachable from the **DSP Rack** tab — click a plugin row in the *Loaded AUv3 Inserts* section to open its native `NSViewController` in a sheet. View controllers are cached per plugin instance so reopening doesn't redo the XPC handshake."),
-            .heading("Out-of-process"),
-            .paragraph("AUv3 hosting is out-of-process by default on macOS — plugin crashes don't take down ToooT. The render block does a per-block `internalRenderBlock` call, RT-safe."),
+            .heading("Check the audio path"),
+            .paragraph("Check DSP Rack for bypass reasons. Hosted instruments receive live and sequenced MIDI. Channel effects can load but remain bypassed. Bus inserts process live returns."),
         ]
     )
 
@@ -452,17 +452,9 @@ extension HelpSection {
         icon: "scissors",
         body: [
             .heading("Setup"),
-            .paragraph("Bring your own model — Demucs v4 (htdemucs) is MIT-licensed. Convert with `coremltools`:"),
-            .code("""
-python -m coremltools.converters.unified \\
-    --source pytorch \\
-    --input demucs_htdemucs.pt \\
-    --output Demucs_htdemucs.mlpackage \\
-    --compute-units cpuAndNeuralEngine
-"""),
-            .paragraph("Drop the resulting `Demucs_htdemucs.mlpackage` into the app bundle's Resources folder. ToooT probes for it on init; if absent the menu reports a clear *modelMissing* status."),
+            .paragraph("Stem separation needs a compatible Demucs_htdemucs.mlpackage or .mlmodelc in the app resources. The model is supplied separately. File ▸ Export Stems renders existing channels without a model."),
             .heading("How it runs"),
-            .paragraph("Streams the input file in 7.8 s windows with 1 s overlap. Each window runs through CoreML on the ANE; outputs crossfade with overlap-add. Progress reports back to the status HUD as percent-complete."),
+            .paragraph("ToooT processes overlapping windows of audio and combines the results into drums, bass, vocals and other stems."),
         ]
     )
 
@@ -472,22 +464,17 @@ python -m coremltools.converters.unified \\
         subtitle: "Tools ▸ Generate MIDI. Local transformer → new arrangement clip.",
         icon: "brain.head.profile",
         body: [
-            .heading("Models"),
-            .bullets([
-                "**Magenta MusicTransformer** (Apache 2.0) — well-documented.",
-                "**Anticipation / Mistral-MIDI** (MIT) — smaller, conventional tokenizer.",
-            ]),
             .heading("Setup"),
-            .paragraph("Convert your transformer to `MIDITransformer.mlpackage` via `coremltools` and drop it into Resources. ToooT uses Magenta's *performance event* vocabulary by default (PAD / SOS / EOS / 128 note-on / 128 note-off / 128 time-shift / velocity-bin)."),
+            .paragraph("The app resources must contain a compatible MIDITransformer.mlpackage or .mlmodelc with the expected token vocabulary. Opening an existing MIDI file works without a model."),
             .heading("Output"),
-            .paragraph("Generated `[ClipMIDIEvent]` becomes a new `.midi` arrangement clip on a fresh track. The render path picks it up immediately on the next snapshot publish."),
+            .paragraph("Generated `[ClipMIDIEvent]` becomes a new `.midi` arrangement clip on a fresh track. The next song snapshot includes the active arrangement."),
         ]
     )
 
     public static let maskingAnalyzer = HelpSection(
         id: "masking",
         title: "Frequency-Masking Analyzer",
-        subtitle: "Tools ▸ Frequency-Masking Analyzer. Suggests EQ cuts by spectrum overlap.",
+        subtitle: "Offline analysis of channel spectra. Project input is pending.",
         icon: "waveform.and.magnifyingglass",
         body: [
             .heading("How it works"),
@@ -495,7 +482,7 @@ python -m coremltools.converters.unified \\
             .heading("Output"),
             .paragraph("Ranked `[MaskingSuggestion]` list — masked channel, masking channel, band centre, recommended dB cut, confidence 0–1. The suggested cut is half the masking ratio, capped at −6 dB."),
             .heading("Limitations"),
-            .paragraph("v1 is offline-only. Caller must pre-freeze each channel to PCM (`AudioHost.freezeChannel`) before handing the list to `MaskingAnalyzer.analyze`. The Tools menu item ships the wiring but the freeze-loop is reserved for v2."),
+            .paragraph("The Tools action currently supplies an empty channel list. It cannot analyze the open song or read exported stems. The analyzer needs a caller to supply separate PCM buffers."),
         ]
     )
 
@@ -506,7 +493,7 @@ python -m coremltools.converters.unified \\
         icon: "square.and.arrow.up",
         body: [
             .heading("What it is"),
-            .paragraph("DAW-Project is the Bitwig-led MIT open interchange format. Cubase / Studio One / Bitwig all read it. Replaces AAF / OMF as the proper open path."),
+            .paragraph("The exporter uses the active arrangement. A project with only tracker patterns can produce an empty arrangement. Check the XML before using it elsewhere."),
             .heading("What we export"),
             .bullets([
                 "Tempo + time signature",
@@ -516,7 +503,7 @@ python -m coremltools.converters.unified \\
                 "MIDI notes (paired note-on/off into note-with-duration)",
             ]),
             .heading("Round-trip"),
-            .paragraph("v1 is export-only. Round-trip import is a follow-up; for now, ToooT writes XML other DAWs can import, not vice versa."),
+            .paragraph("ToooT writes a directory of XML files. Import and packaged media exchange are unavailable."),
         ]
     )
 
@@ -526,16 +513,8 @@ python -m coremltools.converters.unified \\
         subtitle: "Network.framework + Bonjour discovery + UDP parameter stream.",
         icon: "person.2.fill",
         body: [
-            .heading("Architecture"),
-            .bullets([
-                "**Discovery** — Bonjour on `_tooot._tcp.local.` via `NWBrowser`",
-                "**Structural sync** — TCP per peer; length-prefixed Automerge change blobs",
-                "**Live tweaks** — UDP multicast at 60 Hz; fixed-size 36-byte `ParamPacket`",
-            ]),
-            .heading("Latency"),
-            .paragraph("LAN one-way is typically 1–5 ms; user-perceived latency including jitter buffer is well under 30 ms. Two collaborators can move the same fader without conflict; structural edits (clip moves, instrument loads) sync via Automerge."),
-            .heading("Status"),
-            .paragraph("Transport (Bonjour + NWConnection + UDP packet wire format) ships in v2.0.x. The Automerge document layer requires vendoring `automerge-swift` — currently a documented seam."),
+            .heading("Development status"),
+            .paragraph("The code includes Bonjour discovery, networking and parameter messages. Shared document editing and automatic conflict resolution are still under development."),
         ]
     )
 
@@ -578,13 +557,8 @@ python -m coremltools.converters.unified \\
                 "`docs/TUTORIAL.md` — step-by-step first session",
                 "`CHANGELOG.md` — release-by-release diff",
             ]),
-            .heading("Open formats ToooT prefers"),
-            .bullets([
-                "**CLAP** (BSD-3) over VST3 (proprietary SDK gate)",
-                "**Ambisonic B-format** + binaural over Atmos (closed Dolby renderer)",
-                "**DAW-Project** (MIT) over AAF / OMF",
-                "**Automerge** (MIT) over central-server collab",
-            ]),
+            .heading("Verification"),
+            .paragraph("See `docs/VERIFICATION.md` for build checks, automated tests and optional hardware coverage."),
             .heading("License"),
             .paragraph("ToooT is **MIT**. No GPL/AGPL dependencies. Build it, fork it, ship it — open-source authoring is the goal."),
         ]

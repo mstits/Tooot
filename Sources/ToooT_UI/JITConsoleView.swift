@@ -596,8 +596,8 @@ public final class JITInterpreter: ObservableObject {
     /// a nil result drops the command instead of corrupting neighbouring
     /// patterns or memory past the allocation.
     private func slabIndex(row: Int, ch: Int) -> Int? {
-        // ch caps at 255 (1-based) — the MAD channel-count header byte stores
-        // at most 255, so channel 256 events could never survive a save.
+        // The shell still limits pattern commands to 1–255. MAD v3 and later
+        // can store all 256 channels using a split channel count.
         guard state.currentPattern >= 0, state.currentPattern < 100,
               row >= 0, row < 64, ch >= 1, ch < kMaxChannels else { return nil }
         return (state.currentPattern * 64 + row) * kMaxChannels + (ch - 1)
@@ -613,6 +613,7 @@ public final class JITInterpreter: ObservableObject {
         macro name = cmd1; cmd2   : Define custom multi-command macros
 
         [ SEQUENCING ]
+        note <row> <ch> <note>    : Rows 0–63, pattern channels 1–255
         fill <ch> <note> <step>   : Step-sequence (e.g., fill 1 36 4)
         arp <ch> <base> <s> <...> : Arpeggiator (e.g., arp 1 60 2 0 4 7)
         tidal <ch> "bd ~ sn hh"   : TidalCycles-style beat parsing
@@ -622,7 +623,7 @@ public final class JITInterpreter: ObservableObject {
 
         [ TRANSFORMS ]
         transpose <ch> <semi>     : Shift pitch by semitones
-        humanize <ch> <amt>       : Randomize timing/velocity
+        humanize <ch> <amt>       : Randomize velocity
         evolve <ch> <prob>        : Procedurally alter notes
         shuffle <ch>              : Randomize event order
         reverse <ch>              : Reverse event order
@@ -643,7 +644,8 @@ public final class JITInterpreter: ObservableObject {
         autosave                  : Write autosave snapshot now
         freeze <ch>               : Render channel to sample + replace events
         stems                     : Export one WAV per active channel
-        export [spotify|apple|youtube|ebu]  : WAV export (optionally mastered)
+        export                    : Raw WAV in the Music folder
+        export master <target>    : Normalize and dither (spotify|apple|youtube|ebu|amazon)
         stretch <inst> <factor>   : SOLA time-stretch on instrument's first region
         pitch <inst> <semis>      : Pitch-shift (duration preserved)
         template <slug>           : Load a starter template (e.g. drum-starter)

@@ -6,22 +6,28 @@ Native ToooT project file. All multi-byte values are little-endian.
 
 ```mermaid
 flowchart TD
-    A["+0x000 · 4 bytes<br/>signature: MADK / MADG / Tooo"]
-    B["+0x004 · 32 bytes<br/>song title (UTF-8 zero-padded; ASCII in versions 0/1)"]
-    C["+0x024 · 256 bytes<br/>reserved padding"]
-    D["+0x124 · header<br/>numPatterns[292] · numChannels[293+291]<br/>formatVersion[294] (0/1 = legacy, 2, 3, 4 = current)<br/>numInstruments[295] · orderListCount[296]"]
-    E["+0x129 · 999 bytes<br/>orderList UInt8 × 999"]
-    F["+0x510<br/>pattern data<br/>patterns × 64 rows × numChannels × 5 bytes<br/>cell: note/inst/vol/effect/param"]
-    G["after patterns<br/>instrument headers 232 bytes × numInstruments"]
-    H["after headers<br/>sample data (Int16 PCM)"]
-    I["optional trailer<br/>TOOO chunk: plugin states + scenes + arrangement"]
-
-    A --> B --> C --> D --> E --> F --> G --> H --> I
+    Header["Fixed header and order list"] --> Cells["Pattern cells"]
+    Cells --> Headers["Instrument headers"]
+    Headers --> Samples["Int16 PCM samples"]
+    Samples -.-> Trailer["Optional TOOO state"]
 ```
 
-Offsets in decimal: signature `0`, title `4`, reserved `36..291` (256 bytes),
-header fields `292..295`, order-list count `296`, order list `297..1295`,
-pattern data starts at `1296` (`0x510`).
+Offsets are decimal. Read the version before combining split counts.
+
+| Bytes | Field |
+|---|---|
+| 0–3 | `MADK`, `MADG` or `Tooo` signature |
+| 4–35 | Zero-padded title |
+| 36–289 | Reserved |
+| 290 | Order count high byte from v2 |
+| 291 | Channel count high byte from v3 |
+| 292 | Pattern count |
+| 293 | Channel count low byte |
+| 294 | Format version |
+| 295 | Instrument count |
+| 296 | Order count low byte from v2 |
+| 297–1295 | Up to 999 pattern indices |
+| 1296 onward (`0x510`) | `patterns × 64 × channels × 5` bytes of cells, then one 232-byte header per instrument |
 
 **Format versions (byte 294).** `0`/`1` are legacy (ASCII text, byte-sized
 channel count, semitone-only notes), `2` added the order-list count and the
@@ -32,7 +38,7 @@ with the current layout, applying each feature only at its version gate.
 
 **Channel count (bytes 293 + 291, version 3).** The engine world holds 256
 channels, which does not fit one byte — a byte clamp saturates at 255 and
-silently drops the channel-256 column on save. Version-3 writers store the
+silently drops the channel-256 column on save. Writers from version 3 onward store the
 count as a 16-bit little-endian value: the low 8 bits in byte 293 and the
 high bits in byte 291, one of the reserved header bytes —
 `count = byte293 | (byte291 << 8)`. Version 0–2 files store the count in
@@ -41,7 +47,7 @@ outside `1…256` as malformed.
 
 **Order-list count (bytes 296 + 290, version 2).** A single byte cannot
 express every legal count (the order list holds up to 999 positions), so
-version-2 writers store the live order-list length as a 16-bit little-endian
+writers from version 2 onward store the live order-list length as a 16-bit little-endian
 value: the low 8 bits in byte 296 and the high bits in byte 290, one of the
 reserved header bytes — `count = byte296 | (byte290 << 8)`, valid up to 999.
 The list itself holds UInt8 pattern indices. Both loaders clamp every
@@ -64,8 +70,7 @@ numChannels × 5` bytes) and the instrument-header table
 (`numInstruments × 232` bytes) are structural: a section cut short by EOF is
 a corrupt file and the loader throws `MADParseError.malformed` naming the
 section and offset — it never silently loads a truncated song. Two aux
-sections stay tolerant by design: sample PCM is clamped to EOF (a cut tail
-truncates that one sample), and the optional TOOO trailer is simply absent
+sections stay tolerant by design: sample PCM is clamped to EOF and the parser’s available bank capacity, and the optional TOOO trailer is simply absent
 if the file ends early (the song still loads without plugin states).
 
 ## Pattern cell
@@ -176,14 +181,14 @@ Conversion to the engine's `Float32` representation uses `vDSP_vflt16` + `vDSP_v
 After the last sample, an optional chunk may appear:
 
 ```mermaid
-flowchart LR
-    Tag["+0 · 4 bytes<br/>TOOO magic"]
-    Len["+4 · 4 bytes<br/>chunkLength (UInt32 LE)"]
-    Body["+8 · N bytes<br/>JSON body<br/>{pluginID: base64(state), scene.N: ..., arrangement: ...}"]
-    Tag --> Len --> Body
+flowchart TD
+    Tag["Offset 0, TOOO signature"] --> Len["Offset 4, UInt32 LE body length"]
+    Len --> Body["Offset 8, JSON string dictionary"]
+    Body --> Transport["transport as JSON text"]
+    Body --> Data["Other keys as base64 data"]
 ```
 
-Plugin IDs are `channelIndex_slotIndex` (AUv3 inserts), `channelIndex_inst` (instrument slot), or the reserved keys `StereoWide` / `ProReverb` for global inserts. The body is a JSON object mapping plugin ID to a base64-encoded state blob (see `MADWriter`'s `JSONEncoder` / `MADParser`'s trailer decode).
+The outer JSON maps string keys to string values. `MADParser` extracts `transport` separately and passes the remaining decoded data to the app. See [project state keys](#project-state-keys) for consumers.
 
 The trailer is decoded **per key**: a single malformed entry (a non-string
 value from a corrupt or hand-edited file) is dropped individually while the
@@ -198,22 +203,25 @@ leaves that side of the tempo untouched on load. `MADParser` extracts the key
 before the base64 plugin-state mapping; legacy files simply lack the key and
 the loader keeps its current tempo.
 
-## Lossless round-trip
+## Project state keys
 
-`MADWriter` → `MADParser` is lossless for:
-- song title (UTF-8; version 3 writers, byte-identical for ASCII titles)
-- pattern data (all cells including effect command+param)
-- note frequencies within the format's range (version 3: semitone note byte
-  + signed-cent param; error under 0.01 cent — except notes that also carry
-  an effect command or a non-zero param, which quantize to the semitone, and
-  frequencies outside note bytes 1..127, which clamp and lose the note)
-- order list and its length (version 2)
-- channel count up to 256 (version 3 16-bit field; version 2 saturated at 255)
-- transport bpm / ticksPerRow (version 2, via the TOOO trailer)
-- instrument name, sample length, loop info, finetune, stereo flag, loop type
-- natural sample rate of the first region (version 4; earlier versions lose it and the legacy raw-step read applies)
-- volume level on a note-off row (rides the velocity slot)
-- PCM data within the 16-bit dynamic range
-- AUv3 plugin state blobs
+| Key | Representation and origin |
+|---|---|
+| `transport` | JSON text, handled separately by the parser |
+| `pluginManifest` | JSON array of AU and CLAP slot descriptors. See [plugin persistence](PLUGINS.md#saving-and-reopening) |
+| `3_inst`, `3_2`, `bus0_1`, `StereoWide`, `ProReverb` | Examples of property list data captured from Audio Units |
+| `arrangement`, `session` | Layouts submitted by the two toolbar editors |
+| `scene.<index>` | One mixer scene per occupied slot |
+| `automation`, `ccLanes` | Automation bank and per-pattern controller dictionaries |
+| `timingMap` | Marker and time signature data when provided by the producer |
 
-UAT suite 18 (`MAD Write/Read Roundtrip`) enforces this on every CI run.
+`Timeline.buildStateBag` merges the host capture, retained keys, scenes and current nonempty lanes. Retaining a key through save and reload does not guarantee that its editor has applied it. The host consumes `pluginManifest` separately. See the [save diagram](ARCHITECTURE.md#file-format).
+
+## Round-trip limits
+
+- Version 4 preserves order count, channel count, optional transport and the natural rate of the first sample region. Additional regions are outside the instrument record.
+- Names truncate at field boundaries. PCM conversion quantizes floating-point samples to signed 16-bit values. The volume column uses 64 steps per unit.
+- The fine-pitch marker stores rounded whole cents, giving up to half a cent of rounding error in range. A competing effect uses the same bytes and leaves semitone precision. Note numbers outside 1–127 cannot round-trip reliably.
+- Plugin recall also depends on the component being installed and exposing document state.
+
+Check [MADWriter](../Sources/ToooT_IO/MADWriter.swift) and [MADParser](../Sources/ToooT_IO/MADParser.swift) together. UAT §18 covers the binary round trip, §71 checks merged state and `MIDIFileImportTests` covers a saved import.

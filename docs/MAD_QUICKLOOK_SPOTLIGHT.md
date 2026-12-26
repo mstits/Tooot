@@ -1,81 +1,37 @@
-# Quick Look + Spotlight extensions for `.mad`
+# Quick Look and Spotlight for MAD files
 
-ToooT ships the data-extraction primitives needed to power both extensions:
+[The bundle script](../bundle.sh) registers `com.tooot.ToooT.mad` so Finder can associate projects with ToooT. It creates no preview extension or metadata importer. [Package.swift](../Package.swift) builds the helpers in `ToooT_IO`. This guide describes integration work for a future packaged build.
 
-| Extension              | Bundle type        | Primitive used                          |
-|------------------------|--------------------|------------------------------------------|
-| Spotlight (search)     | `.mdimporter`      | `MADMetadataReader.read(url:)`           |
-| Quick Look (preview)   | `.appex` (QLPreview) | `MADThumbnail.renderPNG(url:size:)`    |
+## Existing helpers
 
-Both primitives live in `ToooT_IO`. They depend only on Foundation +
-CoreGraphics + ImageIO — no AppKit, no SwiftUI — so they drop into either
-extension target unmodified.
+| Source | Call | Result |
+|---|---|---|
+| [MADMetadata.swift](../Sources/ToooT_IO/MADMetadata.swift) | `MADMetadataReader.read(url:)` | Optional title, format, counts, instrument names and file size for MAD or recognized MOD input |
+| [MADThumbnail.swift](../Sources/ToooT_IO/MADThumbnail.swift) | `MADThumbnail.renderCGImage(url:size:)` | Optional density image for a preview |
+| [MADThumbnail.swift](../Sources/ToooT_IO/MADThumbnail.swift) | `MADThumbnail.renderPNG(url:size:)` | Optional PNG data, default size 256 |
 
-## Why this isn't a Swift Package target
-
-Swift Package Manager does not build `.appex` or `.mdimporter` bundles
-directly. Both are macOS plug-in bundle types that require an Xcode
-project (or a hand-rolled `xcodebuild` invocation) to produce a
-correctly-signed plug-in bundle with the right `Info.plist` keys.
-
-The data extraction is the hard part. Wrapping it in the extension is
-mechanical — see the templates below.
-
-## Quick Look extension (.appex)
-
-1. In Xcode, add a new target → **macOS → Quick Look Preview Extension**.
-2. Replace the generated provider with:
+A host that already links `ToooT_IO` can request both outputs without starting the audio engine.
 
 ```swift
-import QuickLook
+import Foundation
 import ToooT_IO
 
-final class PreviewProvider: QLPreviewProvider, QLPreviewingController {
-    func providePreview(for request: QLFilePreviewRequest) async throws -> QLPreviewReply {
-        QLPreviewReply(contextSize: CGSize(width: 512, height: 512),
-                       isBitmap: true) { ctx in
-            guard let cg = MADThumbnail.renderCGImage(url: request.fileURL, size: 512)
-            else { return }
-            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 512, height: 512))
-        }
-    }
+func previewData(for url: URL) -> (MADMetadata, Data)? {
+    guard let metadata = MADMetadataReader.read(url: url),
+          let image = MADThumbnail.renderPNG(url: url, size: 512)
+    else { return nil }
+    return (metadata, image)
 }
 ```
 
-3. In the extension's `Info.plist`:
-   - `QLSupportedContentTypes`: `["com.tooot.ToooT.mad"]`
-   - `NSExtensionPrincipalClass`: `$(PRODUCT_MODULE_NAME).PreviewProvider`
+## Packaging plan
 
-## Spotlight `.mdimporter`
+1. Add a macOS Quick Look preview extension to the packaging project. Register the same MAD content type as the app. Pass the selected file URL to the thumbnail helper and handle a missing image.
+2. Add a Spotlight metadata importer that calls the reader. Map the title and instrument names to searchable attributes and build a description from format and counts.
+3. Embed and sign the extension bundles with the app. Test Finder preview and Spotlight indexing on a clean installation. App Intents metadata extraction for Shortcuts is a separate build step.
 
-`.mdimporter` is an older C plug-in API. The simplest path is to ship a
-small helper executable that reads a file, converts the metadata to
-JSON, and have a thin Obj-C `.mdimporter` shell out to it.
+## Compatibility checks
 
-The Obj-C side calls:
+Compare metadata against [the binary layout](MAD_FORMAT.md) for a legacy project, a UTF-8 title, an empty song and a version 4 file with 256 channels. The thumbnail reader combines the channel bytes at 293 and 291 for version 3 onward. The metadata reader currently reads only byte 293. At 256 channels it can report zero and calculate the wrong instrument-header offset. The metadata reader also decodes the title as ASCII, so UTF-8 names can be missing. Resolve both discrepancies before relying on indexed counts or names.
 
-```objc
-NSString *jsonPath = [@"/Applications/ToooT.app/Contents/MacOS/tooot-mdls"];
-// run with file path argument, parse JSON, populate attributes dict:
-//   - kMDItemTitle               ← MADMetadata.title
-//   - kMDItemDescription         ← "<format>, <patterns>p, <channels>ch, <instruments>i"
-//   - kMDItemMusicalInstruments  ← MADMetadata.instrumentNames
-//   - kMDItemFSSize              ← MADMetadata.fileSizeBytes
-```
-
-Building `tooot-mdls` is just a CLI executable target wrapping
-`MADMetadataReader.read(url:)` and JSON-encoding the result. Pure
-Foundation, no UI dependencies — drop it next to `ProjectToooTApp` in
-`Package.swift` whenever the importer ships.
-
-## When to actually ship these
-
-Both extensions are quality-of-life features. They're worth wrapping when:
-
-- ToooT is being distributed via the Mac App Store (Spotlight indexing
-  is one of the things reviewers expect of native document apps).
-- A user reports they want to preview / search projects without
-  launching ToooT.
-
-Until then, the primitives sitting in `ToooT_IO` are the load-bearing
-work. Wrapping them is an afternoon, not a sprint.
+Use truncated files to exercise missing results. A readable preview cannot establish that the entire project will load.
